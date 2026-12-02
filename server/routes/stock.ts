@@ -1,8 +1,9 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient, StockMovementType } from '@prisma/client';
+import { StockMovementType } from '@prisma/client';
+import { prisma } from '../db';
+import { recordSecurityAudit } from '../services/auditService';
 
 const router = Router();
-const prisma = new PrismaClient();
 
 /**
  * 1. GET /api/stock
@@ -257,6 +258,15 @@ router.post('/movement', async (req: Request, res: Response, next: NextFunction)
       };
     });
 
+    void recordSecurityAudit({
+      actorUserId: (req as any).user?.id,
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'] as string,
+      action: 'STOCK_MOVEMENT',
+      entityName: 'Stock',
+      entityId: String(variationId),
+      afterState: { quantity: qty, warehouseId: targetWhId },
+    }).catch(() => undefined);
     return res.status(201).json({
       success: true,
       message: 'Movimentação de estoque registrada com sucesso!',

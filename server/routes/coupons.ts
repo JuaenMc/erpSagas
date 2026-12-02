@@ -1,5 +1,6 @@
 import { Router, Request, Response } from 'express';
 import { prisma } from '../db';
+import { recordSecurityAudit } from '../services/auditService';
 
 const router = Router();
 
@@ -25,18 +26,18 @@ router.post('/validate', async (req: Request, res: Response) => {
     });
 
     if (!coupon) {
-      return res.status(404).json({
+      return res.status(400).json({
         success: false,
-        error: 'CouponNotFound',
-        message: `Cupom "${cleanCode}" inválido ou não encontrado.`,
+        error: 'CouponInvalid',
+        message: 'Cupom inválido ou não elegível para este pedido.',
       });
     }
 
     if (!coupon.isActive) {
       return res.status(400).json({
         success: false,
-        error: 'CouponInactive',
-        message: `O cupom "${cleanCode}" está inativo.`,
+        error: 'CouponInvalid',
+        message: 'Cupom inválido ou não elegível para este pedido.',
       });
     }
 
@@ -44,8 +45,8 @@ router.post('/validate', async (req: Request, res: Response) => {
     if (now < coupon.validFrom || now > coupon.validUntil) {
       return res.status(400).json({
         success: false,
-        error: 'CouponExpired',
-        message: `O cupom "${cleanCode}" expirou.`,
+        error: 'CouponInvalid',
+        message: 'Cupom inválido ou não elegível para este pedido.',
       });
     }
 
@@ -53,16 +54,16 @@ router.post('/validate', async (req: Request, res: Response) => {
     if (numericSubtotal < coupon.minPurchase) {
       return res.status(400).json({
         success: false,
-        error: 'MinPurchaseNotMet',
-        message: `Este cupom exige compra mínima de R$ ${coupon.minPurchase.toFixed(2)}.`,
+        error: 'CouponInvalid',
+        message: 'Cupom inválido ou não elegível para este pedido.',
       });
     }
 
     if (coupon.usageLimit && coupon.usedCount >= coupon.usageLimit) {
       return res.status(400).json({
         success: false,
-        error: 'CouponLimitExceeded',
-        message: `O limite de usos do cupom "${cleanCode}" foi atingido.`,
+        error: 'CouponInvalid',
+        message: 'Cupom inválido ou não elegível para este pedido.',
       });
     }
 
@@ -98,7 +99,7 @@ router.post('/validate', async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'ValidateCouponError',
-      message: error.message || 'Falha ao validar cupom.',
+      message: 'Falha ao validar cupom.',
     });
   }
 });
@@ -133,7 +134,7 @@ router.get('/', async (_req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'ListCouponsError',
-      message: error.message || 'Falha ao listar cupons.',
+      message: 'Falha ao listar cupons.',
     });
   }
 });
@@ -179,6 +180,15 @@ router.post('/', async (req: Request, res: Response) => {
       },
     });
 
+    void recordSecurityAudit({
+      actorUserId: (req as any).user?.id,
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'] as string,
+      action: 'COUPON_UPSERT',
+      entityName: 'Coupon',
+      entityId: coupon.id,
+      afterState: { code: coupon.code, type: coupon.type },
+    }).catch(() => undefined);
     return res.status(201).json({
       success: true,
       message: 'Cupom cadastrado com sucesso!',
@@ -188,7 +198,7 @@ router.post('/', async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'CreateCouponError',
-      message: error.message || 'Falha ao criar cupom.',
+      message: 'Falha ao criar cupom.',
     });
   }
 });

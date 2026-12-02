@@ -33,32 +33,50 @@ export const MobileAppPreview: React.FC<MobileAppPreviewProps> = ({
   flashSales,
   onPlaceAppOrder,
 }) => {
+  const safeProducts = Array.isArray(products) ? products : [];
+  const safeCombos = Array.isArray(combos) ? combos : [];
+  const safeFlashSales = Array.isArray(flashSales) ? flashSales : [];
+
   const [activeCategory, setActiveCategory] = useState<'novidades' | 'feminino' | 'infantil' | 'promocoes'>('feminino');
   const [selectedComboItemIds, setSelectedComboItemIds] = useState<string[]>([]);
-  const [cartCount, setCartCount] = useState<number>(3);
+  const [favoriteProductIds] = useState<string[]>([]);
+  const [cartCount, setCartCount] = useState<number>(0);
   const [orderPlacedFeedback, setOrderPlacedFeedback] = useState<boolean>(false);
   const [showOriginalScreenshot, setShowOriginalScreenshot] = useState<boolean>(false);
 
-  // Live countdown matching the reference
-  const [timer, setTimer] = useState({ h: '04', m: '26', s: '03' });
+  const activeCombo = safeCombos.find(c => c.id === 'combo-3-100') || safeCombos[0];
+  const activeFlash = safeFlashSales.find(fs => fs.active) || safeFlashSales[0];
+
+  // Live countdown derivado da oferta relâmpago real ativa (00:00:00 quando não há oferta ativa)
+  const [timer, setTimer] = useState({ h: '00', m: '00', s: '00' });
 
   useEffect(() => {
-    const interval = setInterval(() => {
-      const now = new Date();
-      const s = 60 - now.getSeconds();
-      const m = 26;
-      const h = 4;
+    if (!activeFlash?.endIso) {
+      setTimer({ h: '00', m: '00', s: '00' });
+      return;
+    }
+
+    const updateTimer = () => {
+      const endMs = new Date(activeFlash.endIso).getTime();
+      if (isNaN(endMs)) {
+        setTimer({ h: '00', m: '00', s: '00' });
+        return;
+      }
+      const diffSeconds = Math.max(0, Math.floor((endMs - Date.now()) / 1000));
+      const h = Math.floor(diffSeconds / 3600);
+      const m = Math.floor((diffSeconds % 3600) / 60);
+      const s = diffSeconds % 60;
       setTimer({
         h: h.toString().padStart(2, '0'),
         m: m.toString().padStart(2, '0'),
         s: s.toString().padStart(2, '0'),
       });
-    }, 1000);
-    return () => clearInterval(interval);
-  }, []);
+    };
 
-  const activeCombo = combos.find(c => c.id === 'combo-3-100') || combos[0];
-  const activeFlash = flashSales.find(fs => fs.active) || flashSales[0];
+    updateTimer();
+    const interval = setInterval(updateTimer, 1000);
+    return () => clearInterval(interval);
+  }, [activeFlash?.endIso]);
 
   const toggleProductInCombo = (productId: string) => {
     setSelectedComboItemIds(prev => {
@@ -77,71 +95,57 @@ export const MobileAppPreview: React.FC<MobileAppPreviewProps> = ({
   const handleCheckoutCombo = () => {
     if (selectedComboItemIds.length < 3) return;
 
-    const selectedProds = selectedComboItemIds.map(id => products.find(p => p.id === id)!);
-    const orderNum = `PED-${Math.floor(10000 + Math.random() * 90000)}`;
+    const selectedProds = selectedComboItemIds
+      .map(id => safeProducts.find(p => p.id === id))
+      .filter((p): p is Product => Boolean(p));
+    if (selectedProds.length < 3) return;
+    const orderNum = `PED-${Date.now().toString().slice(-6)}`;
 
     const newOrder: Order = {
       id: `ord-${Date.now()}`,
       orderNumber: orderNum,
       channel: 'APP_SAGAS',
-      channelOrderId: `APP-${Math.floor(100000 + Math.random() * 900000)}`,
-      customerName: 'Mariana Duarte Souza',
-      customerDoc: '388.921.049-22',
+      channelOrderId: `APP-${Date.now().toString().slice(-6)}`,
+      customerName: 'Cliente Preview',
+      customerDoc: '',
       shippingAddress: {
-        street: 'Rua Bela Cintra',
-        number: '1420',
-        neighborhood: 'Consolação',
-        city: 'São Paulo',
-        state: 'SP',
-        zipCode: '01415-001',
+        street: '',
+        number: '',
+        neighborhood: '',
+        city: '',
+        state: '',
+        zipCode: '',
       },
       carrierService: 'CORREIOS_SEDEX',
-      items: selectedProds.map((p, idx) => ({
-        id: `oi-${Date.now()}-${idx}`,
-        productId: p.id,
-        productName: p.title,
-        sku: p.variations[0]?.sku || `${p.id}-01`,
-        size: p.variations[0]?.size || 'M',
-        color: p.variations[0]?.color || 'Padrão',
-        quantity: 1,
-        originalUnitPrice: p.basePrice,
-        finalUnitPrice: 33.33,
-        discountAllocated: Math.round((p.basePrice - 33.33) * 100) / 100,
-      })),
-      subtotal: selectedProds.reduce((acc, p) => acc + p.basePrice, 0),
-      discount: selectedProds.reduce((acc, p) => acc + p.basePrice, 0) - 100,
+      items: selectedProds.map((p, idx) => {
+        const safePrice = Number(p.basePrice || 0);
+        const firstVar = Array.isArray(p.variations) ? p.variations[0] : undefined;
+        return {
+          id: `oi-${Date.now()}-${idx}`,
+          productId: p.id,
+          productName: p.title,
+          sku: firstVar?.sku || p.masterSku || p.id,
+          size: firstVar?.size || 'U',
+          color: firstVar?.color || 'Padrão',
+          quantity: 1,
+          originalUnitPrice: safePrice,
+          finalUnitPrice: 33.33,
+          discountAllocated: Math.round((safePrice - 33.33) * 100) / 100,
+        };
+      }),
+      subtotal: selectedProds.reduce((acc, p) => acc + Number(p.basePrice || 0), 0),
+      discount: Math.max(0, selectedProds.reduce((acc, p) => acc + Number(p.basePrice || 0), 0) - 100),
       shippingFee: 0,
       total: 100.0,
-      comboApplied: 'Combo: 3 Peças por R$ 100',
+      comboApplied: activeCombo?.name || 'Combo Preview',
       saleType: 'COMBO',
       status: 'PROCESSING',
       deliveryStatus: 'PENDENTE',
       createdAt: new Date().toISOString(),
-      trackingNumber: `BR${Math.floor(10000000000 + Math.random() * 90000000000)}X`,
-      trackingCode: `BR${Math.floor(10000000000 + Math.random() * 90000000000)}X`,
+      trackingNumber: '',
+      trackingCode: '',
       labelPrinted: false,
-      packages: [
-        {
-          packageId: `pkg-${Date.now()}-1`,
-          packageLabel: 'Volume 1 de 1 (Combo Look Completo)',
-          trackingCode: `BR${Math.floor(10000000000 + Math.random() * 90000000000)}X`,
-          carrier: 'Correios Sedex',
-          service: 'SEDEX Contrato',
-          weightKg: 0.6,
-          itemsCount: selectedProds.length,
-          currentStatus: 'PENDENTE',
-          events: [
-            {
-              id: `ev-${Date.now()}`,
-              orderId: `ord-${Date.now()}`,
-              timestamp: new Date().toISOString(),
-              location: 'App sagas.moda',
-              description: 'Pedido realizado e pagamento confirmado. Aguardando separação e emissão de etiqueta.',
-              status: 'PENDENTE',
-            },
-          ],
-        },
-      ],
+      packages: [],
     };
 
     onPlaceAppOrder(newOrder);
@@ -393,9 +397,15 @@ export const MobileAppPreview: React.FC<MobileAppPreviewProps> = ({
 
               {/* Cards de Produtos (Horizontal Scroll) */}
               <div className="px-4 py-2 flex gap-3 overflow-x-auto no-scrollbar">
-                {products.map(prod => {
+                {safeProducts.length === 0 ? (
+                  <div className="w-full py-6 px-4 rounded-2xl border border-dashed border-stone-300 bg-stone-50 text-center text-xs text-stone-500">
+                    Nenhum produto cadastrado no catálogo.
+                  </div>
+                ) : (
+                  safeProducts.map(prod => {
                   const isSelectedInCombo = selectedComboItemIds.includes(prod.id);
-                  const isFlash = prod.tags.includes('OFERTA_RELAMPAGO');
+                  const isFlash = Array.isArray(prod.tags) && prod.tags.includes('OFERTA_RELAMPAGO');
+                  const safeBasePrice = Number(prod.basePrice || 0);
 
                   return (
                     <div
@@ -445,16 +455,17 @@ export const MobileAppPreview: React.FC<MobileAppPreviewProps> = ({
                         </h5>
                         <div className="flex items-baseline gap-1">
                           <span className="text-[10px] text-stone-400 line-through">
-                            R$ {prod.basePrice.toFixed(2)}
+                            R$ {safeBasePrice.toFixed(2)}
                           </span>
                           <span className="font-black text-[#f25c48] text-xs">
-                            R$ {isFlash ? (prod.basePrice * 0.55).toFixed(2) : (prod.basePrice * 0.7).toFixed(2)}
+                            R$ {isFlash ? (safeBasePrice * 0.55).toFixed(2) : (safeBasePrice * 0.7).toFixed(2)}
                           </span>
                         </div>
                       </div>
                     </div>
                   );
-                })}
+                })
+                )}
               </div>
 
               {/* Toast / Drawer de Combo Ativo */}
@@ -528,7 +539,7 @@ export const MobileAppPreview: React.FC<MobileAppPreviewProps> = ({
                 <div className="relative">
                   <Heart className="w-5 h-5" />
                   <span className="absolute -top-1 -right-1.5 bg-[#f25c48] text-white text-[8px] font-bold w-3.5 h-3.5 rounded-full flex items-center justify-center">
-                    5
+                    {favoriteProductIds.length}
                   </span>
                 </div>
                 <span className="text-[10px] font-medium">Favoritos</span>

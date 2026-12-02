@@ -5,8 +5,46 @@ import crypto from 'crypto';
 import { prisma } from '../db';
 import { JWT_SECRET, AuthRequest, requireAuth } from '../middleware/auth';
 import { RoleType, MarketplaceChannel } from '@prisma/client';
+import { encryptPii } from '../utils/piiCrypto';
+import { recordSecurityAudit } from '../services/auditService';
 
 const router = Router();
+
+let firebaseCertificateCache: { expiresAt: number; certificates: Record<string, string> } | null = null;
+const loginFailures = new Map<string, { failures: number; lockedUntil: number }>();
+
+async function verifyFirebaseIdToken(idToken: string) {
+  const now = Date.now();
+  if (!firebaseCertificateCache || firebaseCertificateCache.expiresAt <= now) {
+    const response = await fetch('https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com');
+    if (!response.ok) throw new Error('Firebase certificate unavailable');
+    const cacheControl = response.headers.get('cache-control') || '';
+    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+    const maxAgeSeconds = maxAgeMatch ? Number(maxAgeMatch[1]) : 300;
+    firebaseCertificateCache = {
+      expiresAt: now + Math.max(60, maxAgeSeconds) * 1000,
+      certificates: await response.json(),
+    };
+  }
+  const header = JSON.parse(Buffer.from(idToken.split('.')[0], 'base64url').toString('utf8')) as any;
+  const certificate = firebaseCertificateCache.certificates[header.kid];
+  if (!certificate) {
+    firebaseCertificateCache = null;
+    throw new Error('Firebase signing certificate not found');
+  }
+  const projectId = process.env.FIREBASE_PROJECT_ID;
+  if (!projectId) throw new Error('FIREBASE_PROJECT_ID is not configured');
+  const decoded = jwt.verify(idToken, certificate, { algorithms: ['RS256'] }) as jwt.JwtPayload;
+  if (
+    decoded.iss !== `https://securetoken.google.com/${projectId}` ||
+    decoded.aud !== projectId ||
+    !decoded.sub ||
+    decoded.email_verified !== true
+  ) {
+    throw new Error('Invalid Firebase ID token');
+  }
+  return decoded;
+}
 
 function generateCustomerHash(identifier: string): string {
   return crypto.createHash('sha256').update(identifier.trim().toLowerCase()).digest('hex');
@@ -18,9 +56,9 @@ function generateCustomerHash(identifier: string): string {
  */
 router.post('/register', async (req: AuthRequest, res: Response) => {
   try {
-    const { email, password, name, phone, firebaseUid } = req.body;
+    const { email, password, name, phone, firebaseIdToken } = req.body;
 
-    if (!email || (!password && !firebaseUid)) {
+    if (!email) {
       return res.status(400).json({
         success: false,
         error: 'ValidationError',
@@ -29,6 +67,21 @@ router.post('/register', async (req: AuthRequest, res: Response) => {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
+    let firebaseUser: jwt.JwtPayload | null = null;
+    if (firebaseIdToken) {
+      firebaseUser = await verifyFirebaseIdToken(String(firebaseIdToken));
+      if (String(firebaseUser.email).trim().toLowerCase() !== normalizedEmail) {
+        return res.status(401).json({ success: false, error: 'InvalidCredentials', message: 'E-mail ou senha inválidos.' });
+      }
+    } else {
+      if (typeof password !== 'string' || password.length < 8 || !/[A-Za-z]/.test(password) || !/\d/.test(password)) {
+        return res.status(400).json({
+          success: false,
+          error: 'WeakPassword',
+          message: 'A senha deve ter pelo menos 8 caracteres, incluindo letras e números.',
+        });
+      }
+    }
 
     // Obter Tenant Principal
     const tenant = await prisma.tenant.findFirst({ where: { slug: 'sagas-moda' } }) || await prisma.tenant.findFirst();
@@ -49,8 +102,9 @@ router.post('/register', async (req: AuthRequest, res: Response) => {
       });
     }
 
-    const salt = await bcrypt.genSalt(10);
-    const passwordHash = password ? await bcrypt.hash(password, salt) : 'FIREBASE_AUTH_PROVIDER';
+    const passwordHash = password && !firebaseIdToken
+      ? await bcrypt.hash(password, 12)
+      : 'FIREBASE_AUTH_PROVIDER';
     const fullName = name ? name.trim() : 'Cliente SAGAS';
     const userPhone = phone ? phone.trim() : null;
 
@@ -67,7 +121,7 @@ router.post('/register', async (req: AuthRequest, res: Response) => {
         },
       });
 
-      const cpfHash = generateCustomerHash(firebaseUid || normalizedEmail);
+      const cpfHash = generateCustomerHash(firebaseUser?.sub || normalizedEmail);
       await tx.customer.upsert({
         where: { cpfHash },
         update: {
@@ -80,7 +134,7 @@ router.post('/register', async (req: AuthRequest, res: Response) => {
           tenantId: tenant.id,
           fullName,
           cpfHash,
-          cpfEnc: Buffer.from(firebaseUid || normalizedEmail).toString('base64'),
+          cpfEnc: encryptPii(firebaseUser?.sub || normalizedEmail),
           email: normalizedEmail,
           phone: userPhone || '11999999999',
           passwordHash,
@@ -100,8 +154,17 @@ router.post('/register', async (req: AuthRequest, res: Response) => {
         role: result.role,
       },
       JWT_SECRET,
-      { expiresIn: '30d' }
+      { algorithm: 'HS256', expiresIn: '12h' }
     );
+    void recordSecurityAudit({
+      actorUserId: result.id,
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'] as string,
+      action: 'AUTH_REGISTER',
+      entityName: 'User',
+      entityId: result.id,
+      afterState: { email: normalizedEmail, role: result.role },
+    }).catch(() => undefined);
 
     return res.status(201).json({
       success: true,
@@ -117,11 +180,11 @@ router.post('/register', async (req: AuthRequest, res: Response) => {
       },
     });
   } catch (error: any) {
-    console.error('Erro em POST /api/auth/register:', error);
+    console.error('Erro em POST /api/auth/register:', error?.name || 'InternalError');
     return res.status(500).json({
       success: false,
       error: 'RegisterError',
-      message: error.message || 'Falha ao registrar usuário.',
+      message: 'Falha ao registrar usuário.',
     });
   }
 });
@@ -132,7 +195,15 @@ router.post('/register', async (req: AuthRequest, res: Response) => {
  */
 router.post('/login', async (req: AuthRequest, res: Response) => {
   try {
-    const { email, password, firebaseUid, name } = req.body;
+    const { email, password, firebaseIdToken, firebaseUid, name } = req.body;
+
+    if (firebaseUid) {
+      return res.status(400).json({
+        success: false,
+        error: 'FirebaseTokenRequired',
+        message: 'Autenticação Firebase requer firebaseIdToken.',
+      });
+    }
 
     if (!email) {
       return res.status(400).json({
@@ -143,53 +214,66 @@ router.post('/login', async (req: AuthRequest, res: Response) => {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
+    const lockout = loginFailures.get(normalizedEmail);
+    if (lockout && lockout.lockedUntil > Date.now()) {
+      void recordSecurityAudit({
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'] as string,
+        action: 'AUTH_LOCKOUT',
+        entityName: 'User',
+        entityId: normalizedEmail,
+        afterState: { email: normalizedEmail },
+      }).catch(() => undefined);
+      return res.status(429).json({ success: false, error: 'TooManyRequests', message: 'Muitas tentativas. Tente novamente mais tarde.' });
+    }
 
-    // 1. Procurar na tabela User
-    let user = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-    });
-
-    // Se login via Firebase Auth (Google ou Email) e usuário ainda não existe no Postgres, cria automaticamente
-    if (!user && firebaseUid) {
-      const tenant = await prisma.tenant.findFirst({ where: { slug: 'sagas-moda' } }) || await prisma.tenant.findFirst();
-      if (tenant) {
-        user = await prisma.user.create({
-          data: {
-            tenantId: tenant.id,
-            email: normalizedEmail,
-            fullName: name || 'Cliente SAGAS',
-            passwordHash: 'FIREBASE_AUTH_PROVIDER',
-            role: RoleType.CUSTOMER,
-          },
-        });
-
-        const cpfHash = generateCustomerHash(firebaseUid);
-        await prisma.customer.upsert({
-          where: { cpfHash },
-          update: { fullName: name || 'Cliente SAGAS', email: normalizedEmail },
-          create: {
-            tenantId: tenant.id,
-            fullName: name || 'Cliente SAGAS',
-            cpfHash,
-            cpfEnc: Buffer.from(firebaseUid).toString('base64'),
-            email: normalizedEmail,
-            phone: '11999999999',
-            AcquisitionChannel: MarketplaceChannel.APP_SAGAS,
-          },
-        });
+    let firebaseUser: jwt.JwtPayload | null = null;
+    if (firebaseIdToken) {
+      try {
+        firebaseUser = await verifyFirebaseIdToken(String(firebaseIdToken));
+        if (String(firebaseUser.email).trim().toLowerCase() !== normalizedEmail) {
+          throw new Error('Email mismatch');
+        }
+      } catch {
+        return res.status(401).json({ success: false, error: 'InvalidCredentials', message: 'E-mail ou senha inválidos.' });
       }
     }
 
+    let user = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+    });
     if (!user) {
-      return res.status(401).json({
-        success: false,
-        error: 'InvalidCredentials',
-        message: 'E-mail ou senha incorretos.',
-      });
+      await bcrypt.compare(password || 'invalid-password', '$2b$12$uPzQGJZr2Y7rI9qE2c0wSOWr5r8mR2qN4f3R2m7V2m9P5qX5lR1s.');
+      const current = loginFailures.get(normalizedEmail) || { failures: 0, lockedUntil: 0 };
+      current.failures += 1;
+      if (current.failures >= 10) current.lockedUntil = Date.now() + 60 * 60 * 1000;
+      else if (current.failures >= 5) current.lockedUntil = Date.now() + 15 * 60 * 1000;
+      loginFailures.set(normalizedEmail, current);
+      void recordSecurityAudit({
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'] as string,
+        action: 'AUTH_LOGIN_FAILED',
+        entityName: 'User',
+        entityId: normalizedEmail,
+      }).catch(() => undefined);
+      void recordSecurityAudit({
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'] as string,
+        action: 'AUTH_LOGIN_FAILED',
+        entityName: 'User',
+        entityId: normalizedEmail,
+      }).catch(() => undefined);
+      return res.status(401).json({ success: false, error: 'InvalidCredentials', message: 'E-mail ou senha inválidos.' });
     }
 
-    // Se o login for por senha convencional, validar hash
-    if (!firebaseUid) {
+    if (firebaseIdToken) {
+      if (user.role === 'ADMIN' || user.role === 'SUPER_ADMIN') {
+        return res.status(401).json({ success: false, error: 'InvalidCredentials', message: 'E-mail ou senha inválidos.' });
+      }
+      if (user.passwordHash !== 'FIREBASE_AUTH_PROVIDER') {
+        // Existing password accounts may also bind to verified Firebase identity.
+      }
+    } else {
       if (!password) {
         return res.status(400).json({
           success: false,
@@ -200,23 +284,25 @@ router.post('/login', async (req: AuthRequest, res: Response) => {
 
       // Se a conta foi criada via Firebase provider
       if (user.passwordHash === 'FIREBASE_AUTH_PROVIDER') {
-        return res.status(400).json({
-          success: false,
-          error: 'UseGoogleLogin',
-          message: 'Esta conta foi criada com o Google. Por favor, utilize o botão "Entrar com Google".',
-        });
+        return res.status(401).json({ success: false, error: 'InvalidCredentials', message: 'E-mail ou senha inválidos.' });
       }
 
       const isMatch = await bcrypt.compare(password, user.passwordHash);
       if (!isMatch) {
+        const current = loginFailures.get(normalizedEmail) || { failures: 0, lockedUntil: 0 };
+        current.failures += 1;
+        if (current.failures >= 10) current.lockedUntil = Date.now() + 60 * 60 * 1000;
+        else if (current.failures >= 5) current.lockedUntil = Date.now() + 15 * 60 * 1000;
+        loginFailures.set(normalizedEmail, current);
         return res.status(401).json({
           success: false,
           error: 'InvalidCredentials',
-          message: 'E-mail ou senha incorretos.',
+          message: 'E-mail ou senha inválidos.',
         });
       }
     }
 
+    loginFailures.delete(normalizedEmail);
     // Atualizar último login
     await prisma.user.update({
       where: { id: user.id },
@@ -232,8 +318,17 @@ router.post('/login', async (req: AuthRequest, res: Response) => {
         role: user.role,
       },
       JWT_SECRET,
-      { expiresIn: '30d' }
+      { algorithm: 'HS256', expiresIn: '12h' }
     );
+    void recordSecurityAudit({
+      actorUserId: user.id,
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'] as string,
+      action: 'AUTH_LOGIN_SUCCESS',
+      entityName: 'User',
+      entityId: user.id,
+      afterState: { email: user.email, role: user.role },
+    }).catch(() => undefined);
 
     return res.status(200).json({
       success: true,
@@ -249,11 +344,11 @@ router.post('/login', async (req: AuthRequest, res: Response) => {
       },
     });
   } catch (error: any) {
-    console.error('Erro em POST /api/auth/login:', error);
+    console.error('Erro em POST /api/auth/login:', error?.name || 'InternalError');
     return res.status(500).json({
       success: false,
       error: 'LoginError',
-      message: error.message || 'Falha ao autenticar usuário.',
+      message: 'Falha ao autenticar usuário.',
     });
   }
 });
@@ -330,7 +425,7 @@ router.get('/me', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'AuthMeError',
-      message: error.message || 'Falha ao carregar perfil do usuário.',
+      message: 'Falha ao carregar perfil do usuário.',
     });
   }
 });

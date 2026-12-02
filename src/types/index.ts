@@ -37,6 +37,7 @@ export interface SalesMetricDay {
   tiktokSales: number;
   ordersCount: number;
   platformFees: number;
+  cmv?: number;
 }
 
 export interface MarketplaceCommissionSummary {
@@ -209,7 +210,9 @@ export interface Order {
   orderNumber: string;
   channel: MarketplaceChannel;
   channelOrderId: string;
+  customerId?: string;
   customerName: string;
+  customerEmail?: string;
   customerDoc: string;
   customerPhone?: string;
   shippingAddress: {

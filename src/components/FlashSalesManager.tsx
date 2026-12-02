@@ -26,7 +26,7 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
   setFlashSales,
   products,
 }) => {
-  const [timeLeft, setTimeLeft] = useState({ hours: 4, minutes: 26, seconds: 3 });
+  const [timeLeft, setTimeLeft] = useState({ hours: 0, minutes: 0, seconds: 0 });
   const [isModalOpen, setIsModalOpen] = useState(false);
 
   // New Flash Sale form state
@@ -38,7 +38,7 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
     maxReservedStock: number;
   }>({
     name: 'Mega Ofertas Relâmpago da Noite',
-    productIds: ['prod-3-conjunto-moletom'],
+    productIds: [],
     durationHours: 6,
     discountPercentage: 45,
     maxReservedStock: 50,
@@ -48,11 +48,18 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
 
   // Dynamic live countdown tick
   useEffect(() => {
-    if (!activeSale) return;
+    if (!activeSale?.endIso) {
+      setTimeLeft({ hours: 0, minutes: 0, seconds: 0 });
+      return;
+    }
 
-    const timer = setInterval(() => {
+    const updateTick = () => {
       const now = Date.now();
       const end = new Date(activeSale.endIso).getTime();
+      if (isNaN(end)) {
+        setTimeLeft({ hours: 0, minutes: 0, seconds: 0 });
+        return;
+      }
       const diffSeconds = Math.max(0, Math.floor((end - now) / 1000));
 
       const h = Math.floor(diffSeconds / 3600);
@@ -60,7 +67,10 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
       const s = diffSeconds % 60;
 
       setTimeLeft({ hours: h, minutes: m, seconds: s });
-    }, 1000);
+    };
+
+    updateTick();
+    const timer = setInterval(updateTick, 1000);
 
     return () => clearInterval(timer);
   }, [activeSale]);
@@ -137,7 +147,9 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
               </div>
             </div>
             <p className="text-[10px] text-stone-400 mt-2 font-mono">
-              Timestamp Unix: {new Date(activeSale?.endIso || Date.now()).getTime()}
+              {activeSale
+                ? `Timestamp Unix: ${new Date(activeSale.endIso).getTime()}`
+                : 'Nenhuma oferta relâmpago ativa'}
             </p>
           </div>
         </div>
@@ -162,7 +174,13 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
           </div>
 
           <div className="space-y-4">
-            {flashSales.map(sale => {
+            {flashSales.length === 0 ? (
+              <div className="bg-white border border-dashed border-stone-300 rounded-2xl p-8 text-center text-xs text-stone-500">
+                0 registros — Nenhuma oferta relâmpago agendada no momento. Clique em{' '}
+                <strong className="text-stone-800">Agendar Flash Sale</strong> para criar uma campanha.
+              </div>
+            ) : (
+              flashSales.map(sale => {
               const percentSold = Math.min(
                 100,
                 Math.round((sale.soldCount / Math.max(1, sale.maxReservedStock)) * 100)
@@ -246,11 +264,12 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
                       Produtos Participantes:
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {sale.productIds.map(pid => {
+                      {(Array.isArray(sale.productIds) ? sale.productIds : []).map(pid => {
                         const prod = products.find(p => p.id === pid);
                         if (!prod) return null;
+                        const safeBasePrice = Number(prod.basePrice || 0);
                         const promoPrice =
-                          prod.basePrice * (1 - sale.discountPercentage / 100);
+                          safeBasePrice * (1 - sale.discountPercentage / 100);
 
                         return (
                           <div
@@ -266,7 +285,7 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
                               <p className="font-bold text-stone-900 truncate">{prod.title}</p>
                               <div className="flex items-center gap-1.5">
                                 <span className="text-stone-400 line-through text-[11px]">
-                                  R$ {prod.basePrice.toFixed(2)}
+                                  R$ {safeBasePrice.toFixed(2)}
                                 </span>
                                 <span className="font-extrabold text-rose-600 text-xs">
                                   R$ {promoPrice.toFixed(2)}
@@ -280,7 +299,8 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
                   </div>
                 </div>
               );
-            })}
+            })
+            )}
           </div>
         </div>
 
@@ -410,7 +430,12 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
                   Selecione os Produtos da Oferta
                 </label>
                 <div className="max-h-40 overflow-y-auto space-y-1.5 border border-stone-200 rounded-lg p-2">
-                  {products.map(p => {
+                  {products.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-stone-400">
+                      0 registros — Cadastre produtos no banco Neon para vinculá-los a uma Flash Sale.
+                    </div>
+                  ) : (
+                    products.map(p => {
                     const isChecked = formData.productIds.includes(p.id);
                     return (
                       <button
@@ -432,7 +457,8 @@ export const FlashSalesManager: React.FC<FlashSalesManagerProps> = ({
                         <span>{isChecked ? '✓' : '+'}</span>
                       </button>
                     );
-                  })}
+                  })
+                  )}
                 </div>
               </div>
 

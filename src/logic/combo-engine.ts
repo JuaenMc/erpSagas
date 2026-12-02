@@ -66,7 +66,14 @@ export function evaluateComboRule(
   items: ComboItem[],
   rule: ComboRule
 ): ComboEvaluationResult {
-  const originalTotal = items.reduce((acc, i) => acc + i.unitPrice * i.quantity, 0);
+  const safeItems = Array.isArray(items) ? items : [];
+  const eligibleCategories = Array.isArray(rule.eligibleCategoryIds)
+    ? rule.eligibleCategoryIds
+    : [];
+  const fixedIds = Array.isArray(rule.fixedProductIds) ? rule.fixedProductIds : [];
+  const requiredQuantity = Math.max(1, Number(rule.requiredQuantity || 1));
+
+  const originalTotal = safeItems.reduce((acc, i) => acc + i.unitPrice * i.quantity, 0);
 
   if (!rule.active) {
     return {
@@ -75,7 +82,7 @@ export function evaluateComboRule(
       originalTotal,
       discountedTotal: originalTotal,
       totalSavings: 0,
-      allocatedItemPrices: items.map(i => ({
+      allocatedItemPrices: safeItems.map(i => ({
         sku: i.sku,
         originalPrice: i.unitPrice,
         finalEffectivePrice: i.unitPrice,
@@ -88,15 +95,15 @@ export function evaluateComboRule(
   const eligibleItems: { sku: string; price: number; cost: number; originalItem: ComboItem }[] = [];
   const nonEligibleItems: { sku: string; price: number; cost: number; originalItem: ComboItem }[] = [];
 
-  for (const item of items) {
+  for (const item of safeItems) {
     let isEligible = false;
 
-    if (rule.type === 'FIXED_BUNDLE' && rule.fixedProductIds && rule.fixedProductIds.length > 0) {
-      isEligible = rule.fixedProductIds.includes(item.id);
+    if (rule.type === 'FIXED_BUNDLE' && fixedIds.length > 0) {
+      isEligible = fixedIds.includes(item.id);
     } else {
       isEligible =
-        rule.eligibleCategoryIds.includes('*') ||
-        rule.eligibleCategoryIds.includes(item.categoryId.toLowerCase());
+        eligibleCategories.includes('*') ||
+        eligibleCategories.includes((item.categoryId || '').toLowerCase());
     }
 
     for (let q = 0; q < item.quantity; q++) {
@@ -119,7 +126,7 @@ export function evaluateComboRule(
   }
 
   const eligibleCount = eligibleItems.length;
-  const combosFormed = Math.floor(eligibleCount / rule.requiredQuantity);
+  const combosFormed = Math.floor(eligibleCount / requiredQuantity);
 
   if (combosFormed === 0) {
     return {
@@ -128,7 +135,7 @@ export function evaluateComboRule(
       originalTotal,
       discountedTotal: originalTotal,
       totalSavings: 0,
-      allocatedItemPrices: items.map(i => ({
+      allocatedItemPrices: safeItems.map(i => ({
         sku: i.sku,
         originalPrice: i.unitPrice,
         finalEffectivePrice: i.unitPrice,
@@ -140,8 +147,8 @@ export function evaluateComboRule(
   // Ordenar decrescente para agrupar as peças de maior valor primeiro
   eligibleItems.sort((a, b) => b.price - a.price);
 
-  const itemsInCombo = eligibleItems.slice(0, combosFormed * rule.requiredQuantity);
-  const remainingEligibleItems = eligibleItems.slice(combosFormed * rule.requiredQuantity);
+  const itemsInCombo = eligibleItems.slice(0, combosFormed * requiredQuantity);
+  const remainingEligibleItems = eligibleItems.slice(combosFormed * requiredQuantity);
 
   const comboItemsOriginalSum = itemsInCombo.reduce((acc, i) => acc + i.price, 0);
 

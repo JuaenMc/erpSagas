@@ -1,54 +1,10 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient, OrderStatus, StockMovementType } from '@prisma/client';
-import jwt from 'jsonwebtoken';
+import { OrderStatus, StockMovementType } from '@prisma/client';
+import { prisma } from '../db';
+import { requireAdmin } from '../middleware/auth';
 
 const router = Router();
-const prisma = new PrismaClient();
-
-const JWT_SECRET = process.env.JWT_SECRET || 'sagas_jwt_secret_key_2025_omnichannel';
-const ERP_API_KEY = process.env.ERP_INTERNAL_API_KEY || 'sagas_erp_sec_9f8a3c2b1e4d7f6a5b8c9d0e1f2a3b4c';
-const ALLOWED_API_KEYS = new Set([
-  ERP_API_KEY,
-  'sagas_erp_sec_9f8a3c2b1e4d7f6a5b8c9d0e1f2a3b4c',
-  'sagas_erp_prod_e8d7c6b5a49382710f1e2d3c4b5a69788796a5b4c3d2e1f0123456789abcdef0',
-]);
-
-// ============================================================================
-// MIDDLEWARE DE AUTENTICAÇÃO ADMIN (API KEY OU JWT)
-// ============================================================================
-export function authenticateAdminToken(req: Request, res: Response, next: NextFunction) {
-  const providedKey = req.headers['x-api-key'] || req.query.apiKey;
-  if (typeof providedKey === 'string' && ALLOWED_API_KEYS.has(providedKey)) {
-    return next();
-  }
-
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.split(' ')[1];
-    if (ALLOWED_API_KEYS.has(token)) {
-      return next();
-    }
-    try {
-      const decoded = jwt.verify(token, JWT_SECRET) as { userId: string; role?: string };
-      (req as any).adminUser = decoded;
-      return next();
-    } catch {
-      return res.status(401).json({
-        success: false,
-        error: 'UnauthorizedError',
-        message: 'Token de administrador inválido ou expirado.',
-      });
-    }
-  }
-
-  return res.status(401).json({
-    success: false,
-    error: 'UnauthorizedError',
-    message: 'Acesso restrito a administradores. Credencial ausente.',
-  });
-}
-
-router.use(authenticateAdminToken);
+router.use(requireAdmin);
 
 // ============================================================================
 // 1. GET /api/admin/stats - KPIs Financeiros e Operacionais Reais (Prisma Sum/Count)
@@ -202,9 +158,21 @@ router.get('/stats', async (_req: Request, res: Response, next: NextFunction) =>
 router.get('/orders', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { status, search, limit = '100' } = req.query;
+    const validOrderStatuses = Object.values(OrderStatus) as string[];
+    const parsedLimit = Number(limit);
+    const safeLimit = Number.isFinite(parsedLimit)
+      ? Math.min(200, Math.max(1, Math.trunc(parsedLimit)))
+      : 100;
 
     const where: any = {};
     if (status && typeof status === 'string' && status !== 'ALL') {
+      if (!validOrderStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          error: 'ValidationError',
+          message: `Status de pedido inválido: ${status}.`,
+        });
+      }
       where.status = status as OrderStatus;
     }
 
@@ -235,7 +203,7 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
         },
       },
       orderBy: { createdAt: 'desc' },
-      take: Number(limit),
+      take: safeLimit,
     });
 
     const formatted = orders.map((o) => ({
@@ -261,17 +229,17 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
         phone: o.customer.phone,
       },
       address: o.address,
-      items: o.items.map((it) => ({
+      items: (o.items || []).map((it) => ({
         id: it.id,
         variationId: it.variationId,
-        sku: it.variation.sku,
-        size: it.variation.size,
-        color: it.variation.color,
+        sku: it.variation?.sku || '',
+        size: it.variation?.size || 'Único',
+        color: it.variation?.color || 'Padrão',
         quantity: it.quantity,
-        unitPrice: Number(it.unitPrice),
-        unitCostCmv: Number(it.unitCostCmv),
-        productTitle: it.variation.product.title,
-        productImage: it.variation.product.coverImageUrl,
+        unitPrice: Number(it.unitPrice || 0),
+        unitCostCmv: Number(it.unitCostCmv || 0),
+        productTitle: it.variation?.product?.title || 'Produto removido',
+        productImage: it.variation?.product?.coverImageUrl || '',
       })),
     }));
 
@@ -292,6 +260,15 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
   try {
     const { id } = req.params;
     const { status, trackingCode, carrierName = 'Correios SEDEX' } = req.body;
+    const validOrderStatuses = Object.values(OrderStatus) as string[];
+
+    if (status !== undefined && (typeof status !== 'string' || !validOrderStatuses.includes(status))) {
+      return res.status(400).json({
+        success: false,
+        error: 'ValidationError',
+        message: 'Status de pedido inválido.',
+      });
+    }
 
     let existing = await prisma.order.findUnique({
       where: { id },
@@ -317,23 +294,84 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
       (await prisma.warehouse.findFirst({ where: { code: 'CD-SP-01' } })) ||
       (await prisma.warehouse.findFirst());
 
-    const nextStatus = (status as OrderStatus) || existing.status;
-    const prevStatus = existing.status;
+    const paidTargetStatuses: OrderStatus[] = [
+      OrderStatus.PAID,
+      OrderStatus.PICKING,
+      OrderStatus.CHECKED,
+      OrderStatus.PACKED,
+      OrderStatus.SHIPPED,
+      OrderStatus.OUT_FOR_DELIVERY,
+      OrderStatus.DELIVERED,
+    ];
 
     const updated = await prisma.$transaction(async (tx) => {
-      // Se mudou de PENDING_PAYMENT para PAID/SHIPPED/DELIVERED, baixa o estoque físico e libera a reserva
+      // Lock exclusivo na linha do pedido para prevenir race conditions em transições concorrentes
+      const lockedOrders: Array<{ id: string; status: OrderStatus }> = await tx.$queryRaw`
+        SELECT id, status FROM "Order" WHERE id = ${existing!.id} FOR UPDATE
+      `;
+      if (!lockedOrders || lockedOrders.length === 0) {
+        const err: any = new Error('Pedido não encontrado.');
+        err.statusCode = 404;
+        err.name = 'NotFoundError';
+        throw err;
+      }
+
+      const prevStatus = lockedOrders[0].status;
+      const nextStatus = (status as OrderStatus) || prevStatus;
+
+      // Impor transições de estado válidas
+      if (
+        (prevStatus === OrderStatus.CANCELLED || prevStatus === OrderStatus.RETURNED) &&
+        nextStatus !== prevStatus
+      ) {
+        const err: any = new Error(
+          `Não é permitido alterar o status de um pedido ${prevStatus} para ${nextStatus}.`
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+      if (
+        nextStatus === OrderStatus.PENDING_PAYMENT &&
+        prevStatus !== OrderStatus.PENDING_PAYMENT
+      ) {
+        const err: any = new Error(
+          `Não é permitido retornar um pedido ${prevStatus} para PENDING_PAYMENT.`
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+
+      // Agregar itens por variationId ordenados para evitar deadlocks e múltiplas atualizações na mesma linha
+      const qtyByVariation = new Map<string, number>();
+      for (const item of existing!.items || []) {
+        qtyByVariation.set(
+          item.variationId,
+          (qtyByVariation.get(item.variationId) || 0) + Number(item.quantity || 0)
+        );
+      }
+      const sortedVariationEntries = Array.from(qtyByVariation.entries()).sort(([a], [b]) =>
+        a.localeCompare(b)
+      );
+
+      // Se mudou de PENDING_PAYMENT para estado pago/em expedição, baixa o estoque físico e libera a reserva com lock FOR UPDATE
       if (
         prevStatus === OrderStatus.PENDING_PAYMENT &&
-        ['PAID', 'PICKING', 'PACKED', 'SHIPPED', 'DELIVERED'].includes(nextStatus) &&
+        paidTargetStatuses.includes(nextStatus) &&
         warehouse
       ) {
-        for (const item of existing!.items) {
-          const stockRow = await tx.warehouseStock.findFirst({
-            where: { warehouseId: warehouse.id, variationId: item.variationId },
-          });
+        for (const [variationId, totalQty] of sortedVariationEntries) {
+          const stockRows: any[] = await tx.$queryRaw`
+            SELECT id, "stockPhysical", "stockReservedOrder"
+            FROM "WarehouseStock"
+            WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
+            FOR UPDATE
+          `;
+          const stockRow = stockRows?.[0];
           if (stockRow) {
-            const newPhysical = Math.max(0, Number(stockRow.stockPhysical) - item.quantity);
-            const newReserved = Math.max(0, Number(stockRow.stockReservedOrder) - item.quantity);
+            const newPhysical = Math.max(0, Number(stockRow.stockPhysical) - totalQty);
+            const newReserved = Math.max(0, Number(stockRow.stockReservedOrder) - totalQty);
             await tx.warehouseStock.update({
               where: { id: stockRow.id },
               data: {
@@ -345,7 +383,7 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
               data: {
                 warehouseStockId: stockRow.id,
                 type: StockMovementType.SALE_OUT,
-                quantity: -item.quantity,
+                quantity: -totalQty,
                 balanceAfter: newPhysical,
                 referenceDocument: existing!.id,
                 notes: `Baixa definitiva de estoque via aprovação no ERP Admin (Pedido ${existing!.orderNumber})`,
@@ -355,18 +393,22 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
         }
       }
 
-      // Se mudou para CANCELLED a partir de PENDING_PAYMENT, libera reserva
+      // Se mudou para CANCELLED a partir de PENDING_PAYMENT, libera reserva com lock FOR UPDATE
       if (
         prevStatus === OrderStatus.PENDING_PAYMENT &&
         nextStatus === OrderStatus.CANCELLED &&
         warehouse
       ) {
-        for (const item of existing!.items) {
-          const stockRow = await tx.warehouseStock.findFirst({
-            where: { warehouseId: warehouse.id, variationId: item.variationId },
-          });
+        for (const [variationId, totalQty] of sortedVariationEntries) {
+          const stockRows: any[] = await tx.$queryRaw`
+            SELECT id, "stockPhysical", "stockReservedOrder"
+            FROM "WarehouseStock"
+            WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
+            FOR UPDATE
+          `;
+          const stockRow = stockRows?.[0];
           if (stockRow) {
-            const newReserved = Math.max(0, Number(stockRow.stockReservedOrder) - item.quantity);
+            const newReserved = Math.max(0, Number(stockRow.stockReservedOrder) - totalQty);
             await tx.warehouseStock.update({
               where: { id: stockRow.id },
               data: { stockReservedOrder: newReserved },
@@ -375,7 +417,7 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
               data: {
                 warehouseStockId: stockRow.id,
                 type: StockMovementType.RESERVE_RELEASE,
-                quantity: item.quantity,
+                quantity: totalQty,
                 balanceAfter: Number(stockRow.stockPhysical),
                 referenceDocument: existing!.id,
                 notes: `Liberação de reserva por cancelamento no ERP Admin (Pedido ${existing!.orderNumber})`,
@@ -452,6 +494,7 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
       await tx.auditLog.create({
         data: {
           tenantId: existing!.tenantId,
+          actorUserId: (req as any).user?.id && (req as any).user.id !== 'internal-service' ? (req as any).user.id : null,
           entityName: 'Order',
           entityId: ord.id,
           action: 'ADMIN_ORDER_STATUS_UPDATE',
@@ -463,9 +506,9 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
       return ord;
     });
 
-    // Estrutura preparada para Webhook / E-mail Transacional ao Cliente (Fase 2)
+    // Estrutura preparada para Webhook / E-mail Transacional ao Cliente (Fase 2) — sem PII no log
     console.log(
-      `[Customer Notification Webhook Ready] Pedido ${updated.orderNumber} (${existing.customer.email}): Status=${updated.status}, Rastreio=${updated.trackingCode || 'N/A'}`
+      `[Customer Notification Webhook Ready] Pedido ${updated.orderNumber}: Status=${updated.status}, Rastreio=${updated.trackingCode || 'N/A'}`
     );
 
     return res.status(200).json({
@@ -481,7 +524,21 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
         deliveredAt: updated.deliveredAt,
       },
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.statusCode === 400 || error?.name === 'InvalidStatusError') {
+      return res.status(400).json({
+        success: false,
+        error: 'InvalidStatusError',
+        message: error.message || 'Transição de status inválida.',
+      });
+    }
+    if (error?.statusCode === 404 || error?.name === 'NotFoundError') {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: error.message || 'Pedido não encontrado.',
+      });
+    }
     next(error);
   }
 });
@@ -489,8 +546,13 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
 // ============================================================================
 // 4. GET /api/admin/customers - Lista todos os clientes cadastrados
 // ============================================================================
-router.get('/customers', async (_req: Request, res: Response, next: NextFunction) => {
+router.get('/customers', async (req: Request, res: Response, next: NextFunction) => {
   try {
+    const parsedLimit = Number(req.query.limit ?? 100);
+    const safeLimit = Number.isFinite(parsedLimit)
+      ? Math.min(200, Math.max(1, Math.trunc(parsedLimit)))
+      : 100;
+
     const customers = await prisma.customer.findMany({
       include: {
         _count: {
@@ -498,6 +560,7 @@ router.get('/customers', async (_req: Request, res: Response, next: NextFunction
         },
       },
       orderBy: { createdAt: 'desc' },
+      take: safeLimit,
     });
 
     const formatted = customers.map((c) => ({
@@ -611,10 +674,12 @@ router.get('/reports', async (req: Request, res: Response, next: NextFunction) =
       else if (o.channel === 'TIKTOK_SHOP') salesByDayMap[dayKey].tiktokSales += gross;
       else salesByDayMap[dayKey].appSales += gross;
 
-      for (const it of o.items) {
-        const prod = it.variation.product;
+      for (const it of o.items || []) {
         const itemCmv = Number(it.unitCostCmv || 0) * it.quantity;
         salesByDayMap[dayKey].cmv += itemCmv;
+
+        const prod = it.variation?.product;
+        if (!prod) continue;
 
         if (!productSalesMap[prod.id]) {
           productSalesMap[prod.id] = {

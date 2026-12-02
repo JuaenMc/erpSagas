@@ -1,9 +1,12 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient, ProductType, StockMovementType } from '@prisma/client';
+import { ProductType, StockMovementType } from '@prisma/client';
+import { prisma } from '../db';
+import { validateSafeImageUrl } from '../utils/urlValidator';
 import { toStoreProductDto } from '../dto/product.dto';
+import { optionalAuth, AuthRequest } from '../middleware/auth';
+import { recordSecurityAudit } from '../services/auditService';
 
 const router = Router();
-const prisma = new PrismaClient();
 
 /**
  * Resolve categoryId a partir de category ou categoryId enviado no payload
@@ -61,18 +64,20 @@ async function resolveCategoryId(
  * Se ?includeInactive=true for passado (Admin ERP), retorna também os inativos (deletedAt != null).
  * Se um produto estiver com isActive: false (deletedAt != null), a loja sagas.moda NÃO o recebe.
  */
-router.get('/', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/', optionalAuth, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
-    const { category, search, includeInactive } = req.query;
-    const showInactive = includeInactive === 'true';
+    const { category, categoryId, search, includeInactive } = req.query;
+    const categoryFilter = category || categoryId;
+    const isAdmin = req.user?.role === 'ADMIN' || req.user?.role === 'SUPER_ADMIN';
+    const showInactive = includeInactive === 'true' && isAdmin;
 
     const where: any = showInactive ? {} : { deletedAt: null };
 
-    if (category && typeof category === 'string' && category !== 'ALL') {
+    if (categoryFilter && typeof categoryFilter === 'string' && categoryFilter !== 'ALL') {
       where.OR = [
-        { category: { slug: category.toLowerCase() } },
-        { category: { name: { contains: category, mode: 'insensitive' } } },
-        { categoryId: category },
+        { category: { slug: categoryFilter.toLowerCase() } },
+        { category: { name: { contains: categoryFilter, mode: 'insensitive' } } },
+        { categoryId: categoryFilter },
       ];
     }
 
@@ -104,7 +109,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
       orderBy: { createdAt: 'desc' },
     });
 
-    const data = products.map(toStoreProductDto);
+    const data = products.map((product) => toStoreProductDto(product, { includeInternalCost: isAdmin }));
 
     return res.status(200).json({
       success: true,
@@ -120,13 +125,15 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
  * 2. GET /api/products/:id
  * Retorna um produto específico por ID ou masterSku
  */
-router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/:id', optionalAuth, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
+    const isAdmin = req.user?.role === 'ADMIN' || req.user?.role === 'SUPER_ADMIN';
 
     const product = await prisma.product.findFirst({
       where: {
         OR: [{ id }, { masterSku: id }],
+        deletedAt: isAdmin ? undefined : null,
       },
       include: {
         category: true,
@@ -149,7 +156,7 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
 
     return res.status(200).json({
       success: true,
-      data: toStoreProductDto(product),
+      data: toStoreProductDto(product, { includeInternalCost: isAdmin }),
     });
   } catch (error) {
     next(error);
@@ -282,6 +289,9 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
         ...galleryArray,
       ])
     );
+    if (allImages.length > 12 || allImages.some((url) => !validateSafeImageUrl(url))) {
+      return res.status(400).json({ success: false, error: 'ValidationError', message: 'Uma ou mais URLs de imagem são inválidas.' });
+    }
     const primaryImage = allImages[0] || '';
 
     // Obter ou criar depósito principal
@@ -424,6 +434,14 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       });
     });
 
+    void recordSecurityAudit({
+      actorUserId: (req as any).user?.id,
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'] as string,
+      action: 'PRODUCT_CREATE',
+      entityName: 'Product',
+      entityId: createdProduct.id,
+    }).catch(() => undefined);
     return res.status(201).json({
       success: true,
       message: 'Produto criado com sucesso no banco Neon!',
@@ -536,6 +554,11 @@ router.put('/:id', async (req: Request, res: Response, next: NextFunction) => {
             ...galArr,
           ])
         );
+        if (merged.length > 12 || merged.some((url) => !validateSafeImageUrl(url))) {
+          const err: any = new Error('Uma ou mais URLs de imagem são inválidas.');
+          err.statusCode = 400;
+          throw err;
+        }
         newCoverImage = merged[0] || '';
         newGallery = merged;
       }
@@ -654,6 +677,14 @@ router.put('/:id', async (req: Request, res: Response, next: NextFunction) => {
       });
     });
 
+    void recordSecurityAudit({
+      actorUserId: (req as any).user?.id,
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'] as string,
+      action: 'PRODUCT_UPDATE',
+      entityName: 'Product',
+      entityId: String(id),
+    }).catch(() => undefined);
     return res.status(200).json({
       success: true,
       message: 'Produto atualizado com sucesso!',
@@ -790,6 +821,14 @@ router.patch('/:id/stock', async (req: Request, res: Response, next: NextFunctio
       });
     });
 
+    void recordSecurityAudit({
+      actorUserId: (req as any).user?.id,
+      ipAddress: req.ip,
+      userAgent: req.headers['user-agent'] as string,
+      action: 'STOCK_ADJUST',
+      entityName: 'Product',
+      entityId: id,
+    }).catch(() => undefined);
     return res.status(200).json({
       success: true,
       message: 'Estoque atualizado imediatamente no banco Neon!',
@@ -847,6 +886,14 @@ router.delete('/:id', async (req: Request, res: Response, next: NextFunction) =>
         await tx.product.delete({ where: { id } });
       });
 
+      void recordSecurityAudit({
+        actorUserId: (req as any).user?.id,
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'] as string,
+        action: 'PRODUCT_DELETE',
+        entityName: 'Product',
+        entityId: id,
+      }).catch(() => undefined);
       return res.status(200).json({
         success: true,
         message: `Produto '${existing.title}' excluído permanentemente do banco de dados.`,
@@ -864,6 +911,14 @@ router.delete('/:id', async (req: Request, res: Response, next: NextFunction) =>
         }),
       ]);
 
+      void recordSecurityAudit({
+        actorUserId: (req as any).user?.id,
+        ipAddress: req.ip,
+        userAgent: req.headers['user-agent'] as string,
+        action: 'PRODUCT_DELETE',
+        entityName: 'Product',
+        entityId: id,
+      }).catch(() => undefined);
       return res.status(200).json({
         success: true,
         message: `Produto '${existing.title}' desativado e ocultado da loja (histórico de pedidos preservado).`,

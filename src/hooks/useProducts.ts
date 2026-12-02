@@ -17,8 +17,8 @@ export interface UseProductsReturn {
 
 // Adaptador: Transforma o StoreProductDto retornado pelo backend na interface Product do Admin
 export function mapDtoToAdminProduct(dto: any): Product {
-  const basePriceNum = Number(dto.basePrice ?? dto.price ?? 49.9);
-  const costPriceNum = Number(dto.costPrice ?? basePriceNum * 0.4);
+  const basePriceNum = Number(dto.basePrice ?? dto.price ?? 0);
+  const costPriceNum = Number(dto.costPrice ?? 0);
   const isActive = dto.isActive !== false;
 
   const defaultListings: Record<MarketplaceChannel, ChannelListing> = {
@@ -56,13 +56,12 @@ export function mapDtoToAdminProduct(dto: any): Product {
     },
   };
 
-  const variations: ProductVariation[] = (dto.variations || []).map((v: any, index: number) => ({
+  const variations: ProductVariation[] = (Array.isArray(dto.variations) ? dto.variations : []).map((v: any, index: number) => ({
     id: v.id || `var-${Date.now()}-${index}`,
     size: v.size || 'Único',
     color: v.color || 'Padrão',
     sku: v.sku || `${dto.masterSku || 'SKU'}-${index + 1}`,
-    barcodeEan13:
-      v.barcodeEan13 || `789${Math.floor(1000000000 + Math.random() * 9000000000)}`,
+    barcodeEan13: v.barcodeEan13 || '',
     stockReal: Number(v.stockPhysical ?? v.stock ?? v.stockReal ?? 0),
     stockReserved: Number(v.stockReserved ?? 0),
     price: Number(v.price ?? basePriceNum),
@@ -93,8 +92,11 @@ export function mapDtoToAdminProduct(dto: any): Product {
         : categoryId === 'masculino'
         ? 'Masculino'
         : 'Feminino'),
-    imageUrl: dto.coverImageUrl || dto.imageUrl || dto.images?.[0] || '',
-    secondaryImages: dto.mediaGallery || dto.secondaryImages || dto.images?.slice(1) || [],
+    imageUrl: dto.coverImageUrl || dto.imageUrl || (Array.isArray(dto.images) ? dto.images[0] : '') || '',
+    secondaryImages:
+      (Array.isArray(dto.mediaGallery) ? dto.mediaGallery : null) ||
+      (Array.isArray(dto.secondaryImages) ? dto.secondaryImages : null) ||
+      (Array.isArray(dto.images) ? dto.images.slice(1) : []),
     weightGrams: Number(dto.weightGrams || 250),
     dimensionsCm: dto.dimensionsCm || {
       height: 4.0,
@@ -106,7 +108,7 @@ export function mapDtoToAdminProduct(dto: any): Product {
       origem: 0,
       icmsCst: '102',
     },
-    tags: dto.tags || ['sagas', categoryId],
+    tags: Array.isArray(dto.tags) ? dto.tags : ['sagas', categoryId],
     isActive,
     variations,
     channelListings: dto.channelListings || defaultListings,
@@ -114,7 +116,7 @@ export function mapDtoToAdminProduct(dto: any): Product {
   };
 }
 
-export function useProducts(): UseProductsReturn {
+export function useProducts(enabled = true): UseProductsReturn {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -124,23 +126,32 @@ export function useProducts(): UseProductsReturn {
   }, [products]);
 
   const fetchProducts = useCallback(async () => {
+    if (!enabled) {
+      profitCalculatorService.syncProducts([]);
+      setProducts([]);
+      setLoading(false);
+      return;
+    }
     try {
       setLoading(true);
       setError(null);
       const res = await apiClient.get<ApiResponse<any[]>>('/api/products?includeInactive=true');
       if (res && Array.isArray(res.data)) {
         const mapped = res.data.map(mapDtoToAdminProduct);
+        profitCalculatorService.syncProducts(mapped);
         setProducts(mapped);
       } else {
+        profitCalculatorService.syncProducts([]);
         setProducts([]);
       }
     } catch (err: any) {
       setError(err?.message || 'Erro ao carregar produtos');
+      profitCalculatorService.syncProducts([]);
       setProducts([]);
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [enabled]);
 
   useEffect(() => {
     fetchProducts();

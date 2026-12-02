@@ -87,7 +87,7 @@ router.get('/', optionalAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'GetCartError',
-      message: error.message || 'Falha ao buscar itens do carrinho.',
+      message: 'Falha ao buscar itens do carrinho.',
     });
   }
 });
@@ -175,7 +175,7 @@ router.post('/', optionalAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'AddToCartError',
-      message: error.message || 'Falha ao adicionar item ao carrinho.',
+      message: 'Falha ao adicionar item ao carrinho.',
     });
   }
 });
@@ -188,10 +188,18 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     const { quantity } = req.body;
+    const userId = req.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Usuário não autenticado.' });
+    }
+    const ownedItem = await prisma.cartItem.findFirst({ where: { id, OR: [{ userId }, { customerId: userId }] } });
+    if (!ownedItem) {
+      return res.status(404).json({ success: false, error: 'NotFoundError', message: 'Item não encontrado para este usuário.' });
+    }
 
     if (quantity === undefined || Number(quantity) <= 0) {
       // Se quantidade for 0 ou negativa, remove o item
-      await prisma.cartItem.deleteMany({ where: { id } });
+      await prisma.cartItem.delete({ where: { id: ownedItem.id } });
       return res.status(200).json({
         success: true,
         message: 'Item removido do carrinho.',
@@ -215,7 +223,7 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'UpdateCartError',
-      message: error.message || 'Falha ao atualizar quantidade.',
+      message: 'Falha ao atualizar quantidade.',
     });
   }
 });
@@ -227,9 +235,15 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
 router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
-    await prisma.cartItem.deleteMany({
-      where: { id },
-    });
+    const userId = req.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Usuário não autenticado.' });
+    }
+    const ownedItem = await prisma.cartItem.findFirst({ where: { id, OR: [{ userId }, { customerId: userId }] } });
+    if (!ownedItem) {
+      return res.status(404).json({ success: false, error: 'NotFoundError', message: 'Item não encontrado para este usuário.' });
+    }
+    await prisma.cartItem.delete({ where: { id: ownedItem.id } });
 
     return res.status(200).json({
       success: true,
@@ -239,7 +253,7 @@ router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'DeleteCartItemError',
-      message: error.message || 'Falha ao remover item.',
+      message: 'Falha ao remover item.',
     });
   }
 });
@@ -267,7 +281,7 @@ router.delete('/', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'ClearCartError',
-      message: error.message || 'Falha ao limpar carrinho.',
+      message: 'Falha ao limpar carrinho.',
     });
   }
 });
@@ -330,7 +344,7 @@ router.post('/sync', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'SyncCartError',
-      message: error.message || 'Falha ao sincronizar carrinho.',
+      message: 'Falha ao sincronizar carrinho.',
     });
   }
 });

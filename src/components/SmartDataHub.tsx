@@ -68,20 +68,40 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
   const customersData = useMemo(() => {
     const map = new Map<
       string,
-      { id: string; name: string; doc: string; channel: string; totalSpent: number; ordersCount: number }
+      {
+        key: string;
+        id: string;
+        name: string;
+        contact: string;
+        channel: string;
+        totalSpent: number;
+        ordersCount: number;
+      }
     >();
     orders.forEach((o) => {
-      const existing = map.get(o.customerDoc);
+      if (o.status === 'CANCELLED') return;
+      const normalizedId = (o.customerId || '').trim();
+      const normalizedEmail = (o.customerEmail || '').trim().toLowerCase();
+      const normalizedName = (o.customerName || '').trim().toLowerCase();
+      const normalizedPhone = (o.customerPhone || '').trim();
+      const customerKey =
+        normalizedId ||
+        normalizedEmail ||
+        (normalizedPhone ? `${normalizedName}::${normalizedPhone}` : o.id);
+      const contactLabel = o.customerEmail || o.customerPhone || o.customerDoc || '—';
+
+      const existing = map.get(customerKey);
       if (existing) {
-        existing.totalSpent += o.total;
+        existing.totalSpent += Number(o.total || 0);
         existing.ordersCount += 1;
       } else {
-        map.set(o.customerDoc, {
-          id: o.id,
-          name: o.customerName,
-          doc: o.customerDoc,
+        map.set(customerKey, {
+          key: customerKey,
+          id: normalizedId || o.id,
+          name: o.customerName || 'Cliente',
+          contact: contactLabel,
           channel: o.channel,
-          totalSpent: o.total,
+          totalSpent: Number(o.total || 0),
           ordersCount: 1,
         });
       }
@@ -91,23 +111,25 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
 
   const movementsData = useMemo(() => {
     return products.flatMap((p) =>
-      p.variations.map((v) => ({
-        id: `mov-${v.sku}`,
+      (Array.isArray(p.variations) ? p.variations : []).map((v, idx) => ({
+        id: `mov-${p.id}-${v.id || v.sku || idx}`,
         sku: v.sku,
         productTitle: p.title,
-        type: v.stockReserved > 0 ? 'Reserva de Combo' : 'Saldo Disponível',
-        quantity: v.stockReal,
-        updatedAt: 'Hoje, 14:20',
+        type: Number(v.stockReserved || 0) > 0 ? 'Reserva de Combo' : 'Saldo Disponível',
+        quantity: Number(v.stockReal || 0),
+        updatedAt: '—',
       }))
     );
   }, [products]);
 
-  const financialAccounts = [
-    { id: 'fin-1', description: 'Repasse Shopee Brasil — Lote Semanal', type: 'A Receber', amount: 18450.0, dueDate: '28/10/2026', status: 'Confirmado' },
-    { id: 'fin-2', description: 'Fornecedor Têxtil Santa Inês (Malha Canelada)', type: 'A Pagar', amount: -6200.0, dueDate: '30/10/2026', status: 'Pendente' },
-    { id: 'fin-3', description: 'Repasse Mercado Pago — Vendas App & ML', type: 'A Receber', amount: 14120.5, dueDate: '29/10/2026', status: 'Confirmado' },
-    { id: 'fin-4', description: 'Embalagens & Bobinas Térmicas 10x15', type: 'A Pagar', amount: -1180.0, dueDate: '02/11/2026', status: 'Agendado' },
-  ];
+  const financialAccounts: Array<{
+    id: string;
+    description: string;
+    type: string;
+    amount: number;
+    dueDate: string;
+    status: string;
+  }> = [];
 
   // Parser de busca com operadores inteligentes (ex: sku:VEST, margem:<30, canal:SHOPEE)
   const filteredProducts = useMemo(() => {
@@ -122,8 +144,10 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
         if (token.startsWith('sku:')) {
           const val = token.replace('sku:', '');
           return (
-            p.masterSku.toLowerCase().includes(val) ||
-            p.variations.some((v) => v.sku.toLowerCase().includes(val))
+            (p.masterSku || '').toLowerCase().includes(val) ||
+            (Array.isArray(p.variations) ? p.variations : []).some((v) =>
+              (v.sku || '').toLowerCase().includes(val)
+            )
           );
         }
         if (token.startsWith('margem:<')) {
@@ -132,12 +156,12 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
         }
         if (token.startsWith('categoria:')) {
           const val = token.replace('categoria:', '');
-          return p.categoryLabel.toLowerCase().includes(val);
+          return (p.categoryLabel || '').toLowerCase().includes(val);
         }
         return (
-          p.title.toLowerCase().includes(token) ||
-          p.masterSku.toLowerCase().includes(token) ||
-          p.categoryLabel.toLowerCase().includes(token)
+          (p.title || '').toLowerCase().includes(token) ||
+          (p.masterSku || '').toLowerCase().includes(token) ||
+          (p.categoryLabel || '').toLowerCase().includes(token)
         );
       };
 
@@ -179,12 +203,15 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
   const handleExportCsv = () => {
     const headers = ['SKU Mestre', 'Produto', 'Categoria', 'Custo (R$)', 'Preço Base (R$)', 'Estoque Total'];
     const rows = filteredProducts.map((p) => [
-      p.masterSku,
-      `"${p.title}"`,
-      p.categoryLabel,
-      p.costPrice.toFixed(2),
-      p.basePrice.toFixed(2),
-      p.variations.reduce((acc, v) => acc + v.stockReal, 0),
+      p.masterSku || '',
+      `"${p.title || ''}"`,
+      p.categoryLabel || '',
+      Number(p.costPrice || 0).toFixed(2),
+      Number(p.basePrice || 0).toFixed(2),
+      (Array.isArray(p.variations) ? p.variations : []).reduce(
+        (acc, v) => acc + Number(v.stockReal || 0),
+        0
+      ),
     ]);
     const csvContent =
       'data:text/csv;charset=utf-8,' +
@@ -446,9 +473,16 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {filteredProducts.map((p) => {
+                {filteredProducts.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="py-8 text-center text-stone-500">
+                      0 registros — Nenhum produto encontrado no banco de dados.
+                    </td>
+                  </tr>
+                ) : (
+                  filteredProducts.map((p) => {
                   const isEditing = editingRowId === p.id;
-                  const totalStock = p.variations.reduce((acc, v) => acc + v.stockReal, 0);
+                  const totalStock = (p.variations || []).reduce((acc, v) => acc + Number(v.stockReal || 0), 0);
 
                   return (
                     <tr key={p.id} className="hover:bg-stone-50">
@@ -483,7 +517,7 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
                               className="w-20 px-2 py-1 border border-rose-400 rounded text-right font-bold"
                             />
                           ) : (
-                            `R$ ${p.costPrice.toFixed(2).replace('.', ',')}`
+                            `R$ ${Number(p.costPrice || 0).toFixed(2).replace('.', ',')}`
                           )}
                         </td>
                       )}
@@ -498,7 +532,7 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
                               className="w-24 px-2 py-1 border border-rose-400 rounded text-right font-bold"
                             />
                           ) : (
-                            `R$ ${p.basePrice.toFixed(2).replace('.', ',')}`
+                            `R$ ${Number(p.basePrice || 0).toFixed(2).replace('.', ',')}`
                           )}
                         </td>
                       )}
@@ -531,20 +565,17 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
                                 title: p.title,
                                 history: [
                                   {
-                                    date: 'Hoje, 16:40',
-                                    user: ' Carla (Financeiro)',
-                                    change: `Preço base validado em R$ ${p.basePrice.toFixed(2)}`,
-                                  },
-                                  {
-                                    date: 'Ontem, 11:15',
-                                    user: 'Marcos (Estoque)',
-                                    change: 'Recebimento de nota de entrada (+30 unidades)',
+                                    date: p.createdAt
+                                      ? new Date(p.createdAt).toLocaleString('pt-BR')
+                                      : '—',
+                                    user: 'Sistema (Banco Neon)',
+                                    change: `Cadastro atual: Preço base R$ ${Number(p.basePrice || 0).toFixed(2)} · Custo R$ ${Number(p.costPrice || 0).toFixed(2)} · Estoque ${totalStock} un.`,
                                   },
                                 ],
                               })
                             }
                             className="p-1.5 rounded bg-stone-100 hover:bg-stone-200 text-stone-600 cursor-pointer"
-                            title="Ver histórico de alterações"
+                            title="Ver registro atual do produto"
                           >
                             <History className="w-3.5 h-3.5" />
                           </button>
@@ -552,7 +583,8 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
                       </td>
                     </tr>
                   );
-                })}
+                })
+                )}
               </tbody>
             </table>
           </div>
@@ -571,19 +603,27 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {orders.map((o) => (
-                  <tr key={o.id} className="hover:bg-stone-50">
-                    <td className="py-3 px-3 font-mono font-bold text-stone-900">{o.orderNumber}</td>
-                    <td className="py-3 px-3">{o.customerName}</td>
-                    <td className="py-3 px-3 text-stone-600">{o.channel}</td>
-                    <td className="py-3 px-3 text-right font-mono font-bold">
-                      R$ {o.total.toFixed(2).replace('.', ',')}
-                    </td>
-                    <td className="py-3 px-3 text-center font-semibold text-stone-700">
-                      {o.deliveryStatus.replace('_', ' ')}
+                {orders.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-stone-500">
+                      0 registros — Nenhum pedido registrado no banco de dados.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  orders.map((o) => (
+                    <tr key={o.id} className="hover:bg-stone-50">
+                      <td className="py-3 px-3 font-mono font-bold text-stone-900">{o.orderNumber}</td>
+                      <td className="py-3 px-3">{o.customerName}</td>
+                      <td className="py-3 px-3 text-stone-600">{o.channel}</td>
+                      <td className="py-3 px-3 text-right font-mono font-bold">
+                        R$ {Number(o.total || 0).toFixed(2).replace('.', ',')}
+                      </td>
+                      <td className="py-3 px-3 text-center font-semibold text-stone-700">
+                        {(o.deliveryStatus || 'PENDENTE').replace('_', ' ')}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -595,24 +635,32 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
               <thead className="bg-stone-50 text-stone-600 border-b border-stone-200">
                 <tr>
                   <th className="py-2.5 px-3 font-bold">Cliente</th>
-                  <th className="py-2.5 px-3 font-bold">CPF</th>
+                  <th className="py-2.5 px-3 font-bold">E-mail / Contato</th>
                   <th className="py-2.5 px-3 font-bold">Canal de Origem</th>
                   <th className="py-2.5 px-3 font-bold text-right">Pedidos</th>
                   <th className="py-2.5 px-3 font-bold text-right">Total Comprado (LTV)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {customersData.map((c) => (
-                  <tr key={c.doc} className="hover:bg-stone-50">
-                    <td className="py-3 px-3 font-bold text-stone-900">{c.name}</td>
-                    <td className="py-3 px-3 font-mono text-stone-600">{c.doc}</td>
-                    <td className="py-3 px-3 text-stone-600">{c.channel}</td>
-                    <td className="py-3 px-3 text-right font-mono">{c.ordersCount}</td>
-                    <td className="py-3 px-3 text-right font-mono font-bold text-emerald-700">
-                      R$ {c.totalSpent.toFixed(2).replace('.', ',')}
+                {customersData.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-stone-500">
+                      0 registros — Nenhum cliente derivado dos pedidos no banco de dados.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  customersData.map((c) => (
+                    <tr key={c.key} className="hover:bg-stone-50">
+                      <td className="py-3 px-3 font-bold text-stone-900">{c.name}</td>
+                      <td className="py-3 px-3 font-mono text-stone-600">{c.contact}</td>
+                      <td className="py-3 px-3 text-stone-600">{c.channel}</td>
+                      <td className="py-3 px-3 text-right font-mono">{c.ordersCount}</td>
+                      <td className="py-3 px-3 text-right font-mono font-bold text-emerald-700">
+                        R$ {c.totalSpent.toFixed(2).replace('.', ',')}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -631,15 +679,23 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {movementsData.map((m) => (
-                  <tr key={m.id} className="hover:bg-stone-50">
-                    <td className="py-3 px-3 font-mono font-bold text-stone-900">{m.sku}</td>
-                    <td className="py-3 px-3">{m.productTitle}</td>
-                    <td className="py-3 px-3 text-stone-600">{m.type}</td>
-                    <td className="py-3 px-3 text-right font-mono font-bold">{m.quantity} un.</td>
-                    <td className="py-3 px-3 text-right text-stone-500">{m.updatedAt}</td>
+                {movementsData.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-stone-500">
+                      0 registros — Nenhuma variação/movimentação de estoque encontrada.
+                    </td>
                   </tr>
-                ))}
+                ) : (
+                  movementsData.map((m) => (
+                    <tr key={m.id} className="hover:bg-stone-50">
+                      <td className="py-3 px-3 font-mono font-bold text-stone-900">{m.sku}</td>
+                      <td className="py-3 px-3">{m.productTitle}</td>
+                      <td className="py-3 px-3 text-stone-600">{m.type}</td>
+                      <td className="py-3 px-3 text-right font-mono font-bold">{m.quantity} un.</td>
+                      <td className="py-3 px-3 text-right text-stone-500">{m.updatedAt}</td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>
@@ -658,23 +714,31 @@ export const SmartDataHub: React.FC<SmartDataHubProps> = ({
                 </tr>
               </thead>
               <tbody className="divide-y divide-stone-100">
-                {financialAccounts.map((acc) => (
-                  <tr key={acc.id} className="hover:bg-stone-50">
-                    <td className="py-3 px-3 font-bold text-stone-900">{acc.description}</td>
-                    <td className="py-3 px-3 text-stone-600">{acc.type}</td>
-                    <td className="py-3 px-3 font-mono text-stone-600">{acc.dueDate}</td>
-                    <td
-                      className={`py-3 px-3 text-right font-mono font-bold ${
-                        acc.amount >= 0 ? 'text-emerald-700' : 'text-rose-600'
-                      }`}
-                    >
-                      R$ {Math.abs(acc.amount).toFixed(2).replace('.', ',')}
-                    </td>
-                    <td className="py-3 px-3 text-center font-semibold text-stone-700">
-                      {acc.status}
+                {financialAccounts.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="py-8 text-center text-stone-500">
+                      0 registros — Nenhum título financeiro cadastrado.
                     </td>
                   </tr>
-                ))}
+                ) : (
+                  financialAccounts.map((acc) => (
+                    <tr key={acc.id} className="hover:bg-stone-50">
+                      <td className="py-3 px-3 font-bold text-stone-900">{acc.description}</td>
+                      <td className="py-3 px-3 text-stone-600">{acc.type}</td>
+                      <td className="py-3 px-3 font-mono text-stone-600">{acc.dueDate}</td>
+                      <td
+                        className={`py-3 px-3 text-right font-mono font-bold ${
+                          acc.amount >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                        }`}
+                      >
+                        R$ {Math.abs(acc.amount).toFixed(2).replace('.', ',')}
+                      </td>
+                      <td className="py-3 px-3 text-center font-semibold text-stone-700">
+                        {acc.status}
+                      </td>
+                    </tr>
+                  ))
+                )}
               </tbody>
             </table>
           </div>

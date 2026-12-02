@@ -53,7 +53,7 @@ router.get('/', optionalAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'GetFavoritesError',
-      message: error.message || 'Falha ao buscar favoritos.',
+      message: 'Falha ao buscar favoritos.',
     });
   }
 });
@@ -113,7 +113,7 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'AddFavoriteError',
-      message: error.message || 'Falha ao adicionar favorito.',
+      message: 'Falha ao adicionar favorito.',
     });
   }
 });
@@ -146,7 +146,7 @@ router.delete('/:productId', requireAuth, async (req: AuthRequest, res: Response
     return res.status(500).json({
       success: false,
       error: 'RemoveFavoriteError',
-      message: error.message || 'Falha ao remover favorito.',
+      message: 'Falha ao remover favorito.',
     });
   }
 });

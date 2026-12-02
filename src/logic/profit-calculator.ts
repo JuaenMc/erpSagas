@@ -177,7 +177,48 @@ export function simulateChannelProfit(
   feeConfig: ChannelFeeConfigModel,
   customTargetMarginPct?: number
 ): ChannelProfitBreakdown {
-  const price = Math.max(0.01, sellingPrice);
+  const safeCmv = Number.isFinite(cmv) && cmv > 0 ? cmv : 0;
+  const safeSellingPrice = Number.isFinite(sellingPrice) ? sellingPrice : 0;
+
+  const { suggestedPrice, breakEvenPrice } = suggestPriceForMargin(
+    safeCmv,
+    feeConfig,
+    customTargetMarginPct
+  );
+
+  const derivedMarkupPct =
+    safeCmv > 0 ? Math.round(((suggestedPrice - safeCmv) / safeCmv) * 1000) / 10 : 0;
+
+  // Quando o preço de venda é <= 0 (ex: catálogo vazio ou produto sem preço),
+  // retorna métricas neutras sem distorção de margem (-54900%) nem falso alerta de prejuízo.
+  if (safeSellingPrice <= 0) {
+    return {
+      channel: feeConfig.channel,
+      channelLabel: feeConfig.channelLabel,
+      sellingPrice: 0,
+      cmv: safeCmv,
+      commissionPct: feeConfig.commissionPct,
+      commissionAmount: 0,
+      paymentFeePct: feeConfig.paymentFeePct,
+      paymentFeeAmount: 0,
+      fixedFeeApplied: 0,
+      taxPct: feeConfig.taxPct,
+      taxAmount: 0,
+      shippingCostEstimate: 0,
+      packagingCost: 0,
+      totalDeductions: 0,
+      netProfit: 0,
+      marginPct: 0,
+      targetMarginPct: customTargetMarginPct ?? feeConfig.targetMarginPct,
+      breakEvenPrice,
+      suggestedPrice,
+      derivedMarkupPct,
+      semaphore: 'RED',
+      isBelowBreakEven: false,
+    };
+  }
+
+  const price = safeSellingPrice;
   const commissionAmount = Math.round(price * (feeConfig.commissionPct / 100) * 100) / 100;
   const paymentFeeAmount = Math.round(price * (feeConfig.paymentFeePct / 100) * 100) / 100;
   const taxAmount = Math.round(price * (feeConfig.taxPct / 100) * 100) / 100;
@@ -194,18 +235,12 @@ export function simulateChannelProfit(
     taxAmount +
     feeConfig.shippingCostEstimate +
     feeConfig.packagingCost +
-    cmv;
+    safeCmv;
 
   const netProfit = Math.round((price - totalDeductions) * 100) / 100;
   const marginPct = Math.round((netProfit / price) * 1000) / 10;
 
-  const { suggestedPrice, breakEvenPrice } = suggestPriceForMargin(
-    cmv,
-    feeConfig,
-    customTargetMarginPct
-  );
-
-  // Semáforo de Margem: Verde (> 30%), Amarelo (15% a 30%), Vermelho (< 15%)
+  // Semáforo de Margem: Verde (>= 30%), Amarelo (15% a 30%), Vermelho (< 15%)
   let semaphore: 'GREEN' | 'YELLOW' | 'RED' = 'RED';
   if (marginPct >= 30) {
     semaphore = 'GREEN';
@@ -213,14 +248,11 @@ export function simulateChannelProfit(
     semaphore = 'YELLOW';
   }
 
-  const derivedMarkupPct =
-    cmv > 0 ? Math.round(((suggestedPrice - cmv) / cmv) * 1000) / 10 : 0;
-
   return {
     channel: feeConfig.channel,
     channelLabel: feeConfig.channelLabel,
     sellingPrice: price,
-    cmv,
+    cmv: safeCmv,
     commissionPct: feeConfig.commissionPct,
     commissionAmount,
     paymentFeePct: feeConfig.paymentFeePct,

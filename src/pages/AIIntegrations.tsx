@@ -15,8 +15,9 @@ import {
   Sparkles,
   Play,
   ExternalLink,
+  AlertTriangle,
 } from 'lucide-react';
-import apiClient from '../services/apiClient';
+import apiClient, { buildApiUrl } from '../services/apiClient';
 
 interface AgentApiKey {
   id: string;
@@ -80,16 +81,17 @@ export const AIIntegrations: React.FC = () => {
   const [logs, setLogs] = useState<AgentRequestLog[]>([]);
   const [metrics, setMetrics] = useState({
     totalAgentQueries: 0,
-    activeKeysCount: 3,
+    activeKeysCount: 0,
     cartConversionsCount: 0,
     conversionRatePct: 0,
-    avgLatencyMs: 38,
+    avgLatencyMs: 0,
   });
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   // Form Nova Chave
   const [newKeyName, setNewKeyName] = useState('');
-  const [newKeyProvider, setNewKeyProvider] = useState('OpenAI Operator / Custom Agent');
-  const [newKeyMaxOrder, setNewKeyMaxOrder] = useState(1500);
+  const [newKeyProvider, setNewKeyProvider] = useState('OpenAI Operator');
+  const [newKeyMaxOrder] = useState(1500);
   const [createdSecretOnce, setCreatedSecretOnce] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -107,13 +109,39 @@ export const AIIntegrations: React.FC = () => {
   const fetchConfig = useCallback(async () => {
     try {
       setLoading(true);
+      setLoadError(null);
       const data = await apiClient.get<any>('/api/v2/agent/config');
-      if (data?.apiKeys) setApiKeys(data.apiKeys);
+      const realKeys: AgentApiKey[] = Array.isArray(data?.apiKeys) ? data.apiKeys : [];
+      const realLogs: AgentRequestLog[] = Array.isArray(data?.recentLogs)
+        ? data.recentLogs.filter((l: AgentRequestLog) => !String(l.id || '').startsWith('alog-seed-'))
+        : [];
+      setApiKeys(realKeys);
       if (data?.pricingRules) setPricingRules(data.pricingRules);
-      if (data?.recentLogs) setLogs(data.recentLogs);
-      if (data?.metrics) setMetrics(data.metrics);
-    } catch {
-      // Fallback caso o servidor ainda esteja sincronizando o deploy
+      setLogs(realLogs);
+      const totalQueries = realLogs.length;
+      const conversions = realLogs.filter((l) => l.convertedToCart).length;
+      const avgLatency =
+        totalQueries > 0
+          ? Math.round(realLogs.reduce((acc, l) => acc + Number(l.latencyMs || 0), 0) / totalQueries)
+          : 0;
+      setMetrics({
+        totalAgentQueries: totalQueries,
+        activeKeysCount: realKeys.filter((k) => k.isActive).length,
+        cartConversionsCount: conversions,
+        conversionRatePct: totalQueries > 0 ? Math.round((conversions / totalQueries) * 1000) / 10 : 0,
+        avgLatencyMs: avgLatency,
+      });
+    } catch (err: any) {
+      setApiKeys([]);
+      setLogs([]);
+      setMetrics({
+        totalAgentQueries: 0,
+        activeKeysCount: 0,
+        cartConversionsCount: 0,
+        conversionRatePct: 0,
+        avgLatencyMs: 0,
+      });
+      setLoadError(err?.message || 'Não foi possível carregar configurações M2M da API.');
     } finally {
       setLoading(false);
     }
@@ -151,8 +179,8 @@ export const AIIntegrations: React.FC = () => {
         setApiKeys((prev) => prev.map((k) => (k.id === id ? res.keyRecord : k)));
         showToast('Status da chave atualizado!');
       }
-    } catch {
-      setApiKeys((prev) => prev.map((k) => (k.id === id ? { ...k, isActive: !k.isActive } : k)));
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao atualizar status da chave M2M.');
     }
   };
 
@@ -161,8 +189,8 @@ export const AIIntegrations: React.FC = () => {
       await apiClient.delete(`/api/v2/agent/keys/${id}`);
       setApiKeys((prev) => prev.filter((k) => k.id !== id));
       showToast('Chave de Agente revogada.');
-    } catch {
-      setApiKeys((prev) => prev.filter((k) => k.id !== id));
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao revogar chave M2M.');
     }
   };
 
@@ -175,8 +203,8 @@ export const AIIntegrations: React.FC = () => {
         setPricingRules(res.pricingRules);
       }
       showToast('Regras de Preço Dinâmico para Agentes (M2M) salvas!');
-    } catch {
-      showToast('Regras atualizadas localmente.');
+    } catch (err: any) {
+      showToast(err?.message || 'Erro ao salvar regras de preço M2M.');
     } finally {
       setSavingRules(false);
     }
@@ -244,9 +272,7 @@ export const AIIntegrations: React.FC = () => {
             </button>
 
             <a
-              href={`${
-                import.meta.env.VITE_API_URL || 'https://erpsagas.onrender.com'
-              }/api/v2/agent/openapi.json`}
+              href={buildApiUrl('/api/v2/agent/openapi.json')}
               target="_blank"
               rel="noreferrer"
               className="inline-flex items-center gap-2 px-4 py-2.5 rounded-xl bg-stone-700/80 hover:bg-stone-700 text-stone-100 text-xs font-bold border border-stone-600 transition-colors"
@@ -258,6 +284,22 @@ export const AIIntegrations: React.FC = () => {
           </div>
         </div>
 
+        {loadError && (
+          <div className="mt-4 p-3.5 rounded-xl bg-rose-950/70 border border-rose-500/40 text-rose-200 text-xs flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+              <span>{loadError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={fetchConfig}
+              className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold cursor-pointer shrink-0"
+            >
+              Tentar novamente
+            </button>
+          </div>
+        )}
+
         {/* KPIs M2M */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mt-6 pt-6 border-t border-stone-700/80">
           <div className="bg-stone-800/70 rounded-2xl p-4 border border-stone-700/60">
@@ -268,7 +310,9 @@ export const AIIntegrations: React.FC = () => {
               {metrics.totalAgentQueries}
             </span>
             <span className="text-[11px] text-emerald-400 font-semibold">
-              Latência média: {metrics.avgLatencyMs}ms (JSON estrito)
+              {metrics.totalAgentQueries > 0
+                ? `Latência média: ${metrics.avgLatencyMs}ms (JSON estrito)`
+                : '0 registros'}
             </span>
           </div>
 
@@ -280,7 +324,9 @@ export const AIIntegrations: React.FC = () => {
               {apiKeys.filter((k) => k.isActive).length}
             </span>
             <span className="text-[11px] text-stone-300">
-              OpenAI, Perplexity & Google Graph
+              {apiKeys.length === 0
+                ? '0 registros cadastrados'
+                : `${apiKeys.length} chave(s) no total`}
             </span>
           </div>
 
@@ -407,7 +453,14 @@ export const AIIntegrations: React.FC = () => {
 
           {/* Lista de Chaves */}
           <div className="divide-y divide-stone-100">
-            {apiKeys.map((key) => (
+            {apiKeys.length === 0 ? (
+              <div className="py-8 text-center text-xs text-stone-500">
+                {loading
+                  ? 'Carregando chaves M2M...'
+                  : '0 registros — Nenhuma chave M2M cadastrada no momento.'}
+              </div>
+            ) : (
+              apiKeys.map((key) => (
               <div
                 key={key.id}
                 className="py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
@@ -470,7 +523,8 @@ export const AIIntegrations: React.FC = () => {
                   </button>
                 </div>
               </div>
-            ))}
+            ))
+            )}
           </div>
         </div>
 
@@ -716,7 +770,16 @@ export const AIIntegrations: React.FC = () => {
               </tr>
             </thead>
             <tbody className="divide-y divide-stone-100">
-              {logs.map((log) => (
+              {logs.length === 0 ? (
+                <tr>
+                  <td colSpan={7} className="py-8 text-center text-stone-500">
+                    {loading
+                      ? 'Carregando logs M2M...'
+                      : '0 registros — Nenhuma requisição de agente IA registrada ainda.'}
+                  </td>
+                </tr>
+              ) : (
+                logs.map((log) => (
                 <tr key={log.id} className="hover:bg-stone-50/80">
                   <td className="py-3 px-3 font-mono text-stone-500">
                     {new Date(log.timestamp).toLocaleTimeString('pt-BR')}
@@ -761,7 +824,8 @@ export const AIIntegrations: React.FC = () => {
                     </span>
                   </td>
                 </tr>
-              ))}
+              ))
+              )}
             </tbody>
           </table>
         </div>
@@ -771,3 +835,4 @@ export const AIIntegrations: React.FC = () => {
 };
 
 export default AIIntegrations;
+

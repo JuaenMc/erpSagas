@@ -25,7 +25,7 @@ describe('Product DTO Mapper (toStoreProductDto)', () => {
       updatedAt: baseDate,
     };
 
-    const dto = toStoreProductDto(simpleProduct);
+    const dto = toStoreProductDto(simpleProduct, { includeInternalCost: true });
 
     expect(dto.id).toBe('prod-simple-01');
     expect(dto.name).toBe('Vestido Canelado Básico');
@@ -184,7 +184,7 @@ describe('Product DTO Mapper (toStoreProductDto)', () => {
       updatedAt: baseDate,
     };
 
-    const dto = toStoreProductDto(kitProduct);
+    const dto = toStoreProductDto(kitProduct, { includeInternalCost: true });
 
     expect(dto.type).toBe('FIXED_KIT');
     expect(dto.name).toBe('Kit 3 Blusas Básicas Algodão');

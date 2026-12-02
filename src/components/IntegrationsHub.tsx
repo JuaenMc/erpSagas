@@ -18,10 +18,9 @@ import {
   Check,
 } from 'lucide-react';
 import { IntegrationItem, IntegrationCategory, IntegrationStatus } from '../types';
-import { INITIAL_INTEGRATIONS } from '../data/mockData';
 
 export const IntegrationsHub: React.FC = () => {
-  const [integrations, setIntegrations] = useState<IntegrationItem[]>(INITIAL_INTEGRATIONS);
+  const [integrations, setIntegrations] = useState<IntegrationItem[]>([]);
   const [selectedCategory, setSelectedCategory] = useState<'ALL' | IntegrationCategory>('ALL');
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [authModalItem, setAuthModalItem] = useState<IntegrationItem | null>(null);
@@ -205,6 +204,11 @@ export const IntegrationsHub: React.FC = () => {
       </div>
 
       {/* Integrations Grid */}
+      {filtered.length === 0 ? (
+        <div className="bg-white border border-dashed border-stone-300 rounded-2xl p-10 text-center text-xs text-stone-500">
+          0 registros — Nenhuma integração configurada nesta categoria.
+        </div>
+      ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-5 w-full">
         {filtered.map((item) => {
           const isConnected = item.status === 'CONNECTED';
@@ -337,6 +341,7 @@ export const IntegrationsHub: React.FC = () => {
           );
         })}
       </div>
+      )}
 
       {/* OAuth Connection Modal */}
       {authModalItem && (

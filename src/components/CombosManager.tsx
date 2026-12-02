@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import { ComboRuleModel, ComboType, Product } from '../types';
 import { evaluateComboRule, type ComboItem } from '../logic/combo-engine';
+import apiClient from '../services/apiClient';
 
 interface CombosManagerProps {
   combos: ComboRuleModel[];
@@ -30,8 +31,12 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
   setCombos,
   products,
 }) => {
+  const safeCombos = Array.isArray(combos) ? combos : [];
+  const safeProducts = Array.isArray(products) ? products : [];
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [editingCombo, setEditingCombo] = useState<ComboRuleModel | null>(null);
+  const [comboError, setComboError] = useState<string | null>(null);
+  const [savingCombo, setSavingCombo] = useState(false);
 
   // Form state
   const [formData, setFormData] = useState<{
@@ -62,32 +67,28 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
     priority: 1,
   });
 
-  // Simulator state
-  const [selectedProductIds, setSelectedProductIds] = useState<string[]>([
-    'prod-1-vestido-floral',
-    'prod-2-jardineira-unissex',
-    'prod-4-vestido-longo',
-  ]);
+  // Simulator state (somente produtos reais selecionados pelo usuário)
+  const [selectedProductIds, setSelectedProductIds] = useState<string[]>([]);
 
   const [activeSimulatorComboId, setActiveSimulatorComboId] = useState<string>(
-    combos[0]?.id || 'combo-3-100'
+    safeCombos[0]?.id || ''
   );
 
-  const activeComboRule = combos.find(c => c.id === activeSimulatorComboId) || combos[0];
+  const activeComboRule = safeCombos.find(c => c.id === activeSimulatorComboId) || safeCombos[0];
 
-  // Convert selected products to items for pure logic engine
-  const simulatedItems: ComboItem[] = selectedProductIds.map(id => {
-    const p = products.find(prod => prod.id === id);
-    return {
-      id: p?.id || id,
-      sku: p?.variations[0]?.sku || `${p?.id}-SKU`,
-      name: p?.title || 'Produto',
-      categoryId: p?.categoryId || 'infantil',
-      unitPrice: p?.basePrice || 50,
-      costPrice: p?.costPrice || (p?.basePrice || 50) * 0.4,
+  // Convert selected real products to items for pure logic engine
+  const simulatedItems: ComboItem[] = selectedProductIds
+    .map(id => safeProducts.find(prod => prod.id === id))
+    .filter((p): p is Product => Boolean(p))
+    .map(p => ({
+      id: p.id,
+      sku: (Array.isArray(p.variations) ? p.variations[0]?.sku : undefined) || p.masterSku || p.id,
+      name: p.title,
+      categoryId: p.categoryId || 'geral',
+      unitPrice: Number(p.basePrice || 0),
+      costPrice: Number(p.costPrice || 0),
       quantity: 1,
-    };
-  });
+    }));
 
   const evaluationResult = activeComboRule
     ? evaluateComboRule(simulatedItems, {
@@ -97,19 +98,33 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
         type: activeComboRule.type,
         requiredQuantity: activeComboRule.requiredQuantity,
         paidQuantity: activeComboRule.paidQuantity,
-        bundlePrice: activeComboRule.bundlePrice,
-        eligibleCategoryIds: activeComboRule.eligibleCategoryIds,
-        fixedProductIds: activeComboRule.fixedProductIds,
+        bundlePrice: Number(activeComboRule.bundlePrice || 0),
+        eligibleCategoryIds: Array.isArray(activeComboRule.eligibleCategoryIds)
+          ? activeComboRule.eligibleCategoryIds
+          : [],
+        fixedProductIds: Array.isArray(activeComboRule.fixedProductIds)
+          ? activeComboRule.fixedProductIds
+          : Array.isArray((activeComboRule as any).fixedVariationIds)
+          ? (activeComboRule as any).fixedVariationIds
+          : [],
         channelScope: activeComboRule.channelScope,
         active: activeComboRule.active,
         priority: activeComboRule.priority,
       })
     : null;
 
-  const handleToggleActive = (id: string) => {
-    setCombos(prev =>
-      prev.map(c => (c.id === id ? { ...c, active: !c.active } : c))
-    );
+  const handleToggleActive = async (id: string) => {
+    const target = safeCombos.find(c => c.id === id);
+    if (!target) return;
+    setComboError(null);
+    try {
+      await apiClient.put(`/api/combos/${id}`, { active: !target.active });
+      setCombos(prev =>
+        prev.map(c => (c.id === id ? { ...c, active: !c.active } : c))
+      );
+    } catch (err: any) {
+      setComboError(err?.message || 'Erro ao atualizar status do combo no servidor.');
+    }
   };
 
   const handleOpenCreate = () => {
@@ -133,47 +148,78 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
 
   const handleOpenEdit = (combo: ComboRuleModel) => {
     setEditingCombo(combo);
+    const resolvedFixedIds = Array.isArray(combo.fixedProductIds)
+      ? combo.fixedProductIds
+      : Array.isArray((combo as any).fixedVariationIds)
+      ? (combo as any).fixedVariationIds
+      : [];
     setFormData({
       name: combo.name,
       tag: combo.tag,
       type: combo.type || 'FIXED_PRICE',
       requiredQuantity: combo.requiredQuantity,
       paidQuantity: combo.paidQuantity || 2,
-      bundlePrice: combo.bundlePrice,
-      eligibleCategoryIds: combo.eligibleCategoryIds,
-      fixedProductIds: combo.fixedProductIds || [],
+      bundlePrice: Number(combo.bundlePrice || 0),
+      eligibleCategoryIds: Array.isArray(combo.eligibleCategoryIds) ? combo.eligibleCategoryIds : [],
+      fixedProductIds: resolvedFixedIds,
       channelScope: combo.channelScope,
       active: combo.active,
-      description: combo.description,
+      description: combo.description || '',
       priority: combo.priority,
     });
     setIsModalOpen(true);
   };
 
-  const handleSaveCombo = (e: React.FormEvent) => {
+  const handleSaveCombo = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formData.name.trim()) return;
-
-    if (editingCombo) {
-      setCombos(prev =>
-        prev.map(c =>
-          c.id === editingCombo.id
-            ? {
-                ...c,
-                ...formData,
-              }
-            : c
-        )
-      );
-    } else {
-      const newCombo: ComboRuleModel = {
-        id: `combo-${Date.now()}`,
-        ...formData,
-        totalOrdersGenerated: 0,
+    setComboError(null);
+    setSavingCombo(true);
+    try {
+      const payload = {
+        name: formData.name.trim(),
+        tag: formData.tag.trim() || formData.name.trim(),
+        type: formData.type,
+        requiredQuantity: Number(formData.requiredQuantity),
+        paidQuantity: Number(formData.paidQuantity),
+        bundlePrice: Number(formData.bundlePrice),
+        eligibleCategoryIds: formData.eligibleCategoryIds,
+        fixedVariationIds: formData.fixedProductIds,
+        fixedProductIds: formData.fixedProductIds,
+        active: formData.active,
+        priority: Number(formData.priority),
       };
-      setCombos(prev => [newCombo, ...prev]);
+
+      if (editingCombo) {
+        await apiClient.put(`/api/combos/${editingCombo.id}`, payload);
+        setCombos(prev =>
+          prev.map(c =>
+            c.id === editingCombo.id
+              ? {
+                  ...c,
+                  ...formData,
+                  tag: payload.tag,
+                }
+              : c
+          )
+        );
+      } else {
+        const res = await apiClient.post<any>('/api/combos', payload);
+        const createdId = res?.data?.id || `combo-${Date.now()}`;
+        const newCombo: ComboRuleModel = {
+          id: createdId,
+          ...formData,
+          tag: payload.tag,
+          totalOrdersGenerated: 0,
+        };
+        setCombos(prev => [newCombo, ...prev]);
+      }
+      setIsModalOpen(false);
+    } catch (err: any) {
+      setComboError(err?.message || 'Erro ao salvar regra de combo no servidor.');
+    } finally {
+      setSavingCombo(false);
     }
-    setIsModalOpen(false);
   };
 
   const toggleCategory = (cat: string) => {
@@ -227,15 +273,17 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
             <div className="bg-stone-800/80 border border-stone-700 px-3 py-2 rounded-lg flex items-center gap-2">
               <TrendingUp className="w-4 h-4 text-emerald-400" />
               <div>
-                <p className="text-stone-400">Aumento no Ticket Médio</p>
-                <p className="font-bold text-white text-sm">+38.5% no App</p>
+                <p className="text-stone-400">Regras Cadastradas</p>
+                <p className="font-bold text-white text-sm">{safeCombos.length} registro(s)</p>
               </div>
             </div>
             <div className="bg-stone-800/80 border border-stone-700 px-3 py-2 rounded-lg flex items-center gap-2">
               <DollarSign className="w-4 h-4 text-amber-400" />
               <div>
-                <p className="text-stone-400">Margem Média Preservada</p>
-                <p className="font-bold text-white text-sm">~42% de Margem Bruta</p>
+                <p className="text-stone-400">Regras Ativas</p>
+                <p className="font-bold text-white text-sm">
+                  {safeCombos.filter(c => c.active).length} ativa(s)
+                </p>
               </div>
             </div>
             <div className="bg-stone-800/80 border border-stone-700 px-3 py-2 rounded-lg flex items-center gap-2">
@@ -272,8 +320,21 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
             </button>
           </div>
 
+          {comboError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold flex items-center gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0" />
+              <span>{comboError}</span>
+            </div>
+          )}
+
           <div className="space-y-3">
-            {combos.map(combo => (
+            {safeCombos.length === 0 ? (
+              <div className="bg-white border border-dashed border-stone-300 rounded-xl p-8 text-center text-xs text-stone-500">
+                0 registros — Nenhuma regra de combo cadastrada no banco de dados. Clique em{' '}
+                <strong className="text-stone-800">Novo Combo</strong> para criar a primeira regra real.
+              </div>
+            ) : (
+              safeCombos.map(combo => (
               <div
                 key={combo.id}
                 className={`bg-white border rounded-xl p-4 transition-all ${
@@ -329,13 +390,13 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
                       <strong className="text-stone-800">
                         {combo.type === 'BUY_X_PAY_Y'
                           ? `Leve ${combo.requiredQuantity} Pague ${combo.paidQuantity}`
-                          : `${combo.requiredQuantity} peças por R$ ${combo.bundlePrice.toFixed(2)}`}
+                          : `${combo.requiredQuantity} peças por R$ ${Number(combo.bundlePrice || 0).toFixed(2)}`}
                       </strong>
                     </div>
                     <div>
                       <span className="text-stone-400">Categorias:</span>{' '}
                       <span className="text-stone-700 capitalize">
-                        {combo.eligibleCategoryIds.join(', ')}
+                        {(Array.isArray(combo.eligibleCategoryIds) ? combo.eligibleCategoryIds : []).join(', ') || 'Todas'}
                       </span>
                     </div>
                   </div>
@@ -358,7 +419,8 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
                   </div>
                 </div>
               </div>
-            ))}
+            ))
+            )}
           </div>
         </div>
 
@@ -383,7 +445,12 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
 
             {/* Product Picker */}
             <div className="mt-3 space-y-1.5 max-h-48 overflow-y-auto pr-1">
-              {products.map(product => {
+              {safeProducts.length === 0 ? (
+                <div className="p-4 rounded-lg border border-dashed border-stone-300 text-center text-xs text-stone-500">
+                  0 registros — Cadastre produtos no banco de dados para simular combos.
+                </div>
+              ) : (
+                safeProducts.map(product => {
                 const isSelected = selectedProductIds.includes(product.id);
                 return (
                   <button
@@ -407,15 +474,16 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
                     </div>
                     <div className="text-right shrink-0 ml-2">
                       <span className="font-bold text-stone-900 block">
-                        R$ {product.basePrice.toFixed(2)}
+                        R$ {Number(product.basePrice || 0).toFixed(2)}
                       </span>
                       <span className="text-[10px] text-stone-400">
-                        Custo: R$ {product.costPrice.toFixed(2)}
+                        Custo: R$ {Number(product.costPrice || 0).toFixed(2)}
                       </span>
                     </div>
                   </button>
                 );
-              })}
+              })
+              )}
             </div>
 
             {/* Resultados do Motor */}
@@ -480,7 +548,10 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
                       Rateio Fiscal no XML da NF-e (Artigo 52 SEFAZ):
                     </p>
                     <div className="space-y-1">
-                      {evaluationResult.allocatedItemPrices.map((item, idx) => (
+                      {(Array.isArray(evaluationResult.allocatedItemPrices)
+                        ? evaluationResult.allocatedItemPrices
+                        : []
+                      ).map((item, idx) => (
                         <div
                           key={idx}
                           className="flex items-center justify-between text-[11px] bg-white px-2 py-1 rounded border border-stone-200"
@@ -632,9 +703,14 @@ export const CombosManager: React.FC<CombosManagerProps> = ({
                 </button>
                 <button
                   type="submit"
-                  className="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold shadow-xs transition-colors"
+                  disabled={savingCombo}
+                  className="px-5 py-2 rounded-lg bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white font-bold shadow-xs transition-colors"
                 >
-                  {editingCombo ? 'Salvar Alterações' : 'Criar Regra de Combo'}
+                  {savingCombo
+                    ? 'Salvando...'
+                    : editingCombo
+                    ? 'Salvar Alterações'
+                    : 'Criar Regra de Combo'}
                 </button>
               </div>
             </form>

@@ -36,7 +36,11 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!selectedOrder && orders.length > 0) {
+    if (orders.length === 0) {
+      if (selectedOrder !== null) setSelectedOrder(null);
+      return;
+    }
+    if (!selectedOrder || !orders.some((o) => o.id === selectedOrder.id)) {
       setSelectedOrder(orders[0]);
     }
   }, [orders, selectedOrder]);
@@ -206,7 +210,8 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
   };
 
   const getLabelData = (order: Order): ThermalLabelData => {
-    const itemsSummary = order.items.map((i) => `${i.quantity}x ${i.sku}`).join(', ');
+    const itemsSummary = (order.items || []).map((i) => `${i.quantity}x ${i.sku}`).join(', ');
+    const addr = order.shippingAddress;
 
     return {
       orderId: order.orderNumber,
@@ -214,17 +219,17 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
       trackingNumber: order.trackingCode || order.trackingNumber,
       recipientName: order.customerName,
       recipientDoc: order.customerDoc,
-      addressLine1: `${order.shippingAddress.street}, ${order.shippingAddress.number}${
-        order.shippingAddress.complement ? ` - ${order.shippingAddress.complement}` : ''
+      addressLine1: `${addr?.street || ''}, ${addr?.number || ''}${
+        addr?.complement ? ` - ${addr.complement}` : ''
       }`,
-      addressLine2: order.shippingAddress.neighborhood,
-      city: order.shippingAddress.city,
-      state: order.shippingAddress.state,
-      zipCode: order.shippingAddress.zipCode,
-      serviceCode: order.carrierService,
+      addressLine2: addr?.neighborhood || '',
+      city: addr?.city || '',
+      state: addr?.state || '',
+      zipCode: addr?.zipCode || '',
+      serviceCode: order.carrierService || '',
       packageWeightGrams: 420,
       itemsSummary,
-      declarationValue: order.total,
+      declarationValue: Number(order.total || 0),
     };
   };
 
@@ -459,14 +464,14 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                             {order.customerName}
                           </p>
                           <p className="text-[11px] text-stone-500">
-                            {order.shippingAddress.city} - {order.shippingAddress.state} • CEP{' '}
-                            {order.shippingAddress.zipCode}
+                            {order.shippingAddress?.city || ''} - {order.shippingAddress?.state || ''} • CEP{' '}
+                            {order.shippingAddress?.zipCode || ''}
                           </p>
                         </div>
 
                         <div className="text-right shrink-0">
                           <span className="font-black text-stone-900 text-sm block">
-                            R$ {order.total.toFixed(2)}
+                            R$ {Number(order.total || 0).toFixed(2)}
                           </span>
                           <span className="text-[10px] font-mono text-stone-500 block mt-0.5">
                             Rastreio: {order.trackingCode || order.trackingNumber || 'Sem código'}
@@ -480,7 +485,7 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                         onClick={(e) => e.stopPropagation()}
                       >
                         <span className="truncate max-w-xs text-[11px] text-stone-600">
-                          {order.items
+                          {(Array.isArray(order.items) ? order.items : [])
                             .map((i) => `${i.quantity}x ${i.productName} (${i.size})`)
                             .join(', ')}
                         </span>
@@ -634,7 +639,7 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                         </div>
                         <div className="text-right">
                           <span className="font-black text-[10px] bg-stone-900 text-white px-1.5 py-0.5 rounded">
-                            {selectedOrder.carrierService.replace('_', ' ')}
+                            {(selectedOrder.carrierService || '').replace('_', ' ')}
                           </span>
                           <span className="block text-[8px] text-stone-500 mt-0.5 font-bold">
                             {selectedOrder.channel}
@@ -667,15 +672,15 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                         </div>
 
                         <p className="text-[9px] font-semibold text-stone-800">
-                          {selectedOrder.shippingAddress.street},{' '}
-                          {selectedOrder.shippingAddress.number}
+                          {selectedOrder.shippingAddress?.street || ''},{' '}
+                          {selectedOrder.shippingAddress?.number || ''}
                         </p>
                         <p className="text-[10px] font-black text-stone-900">
-                          CIDADE: {selectedOrder.shippingAddress.city} -{' '}
-                          {selectedOrder.shippingAddress.state}
+                          CIDADE: {selectedOrder.shippingAddress?.city || ''} -{' '}
+                          {selectedOrder.shippingAddress?.state || ''}
                         </p>
                         <p className="text-[11px] font-black text-stone-900 font-mono">
-                          CEP: {selectedOrder.shippingAddress.zipCode}
+                          CEP: {selectedOrder.shippingAddress?.zipCode || ''}
                         </p>
                       </div>
 
@@ -699,7 +704,7 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                           <span>VALOR TOTAL: R$ {selectedOrder.total.toFixed(2)}</span>
                         </div>
                         <div className="space-y-0.5 text-stone-700 font-mono mt-0.5">
-                          {selectedOrder.items.map((it, idx) => (
+                          {(selectedOrder.items || []).map((it, idx) => (
                             <div key={idx} className="flex justify-between">
                               <span className="truncate max-w-[210px]">
                                 {it.quantity}x {it.sku}

@@ -99,14 +99,14 @@ export const ProductFormModal: React.FC<ProductFormModalProps> = ({
       setIsActive(editingProduct.isActive !== false);
       setCoverImageUrl(editingProduct.imageUrl || '');
       setExtraImages(
-        editingProduct.secondaryImages && editingProduct.secondaryImages.length > 0
+        Array.isArray(editingProduct.secondaryImages) && editingProduct.secondaryImages.length > 0
           ? editingProduct.secondaryImages
           : ['']
       );
       setNcm((editingProduct.fiscal?.ncm || '61044200').replace(/\D/g, ''));
       setCest((editingProduct.fiscal?.cest || '2803800').replace(/\D/g, ''));
 
-      if (editingProduct.variations && editingProduct.variations.length > 0) {
+      if (Array.isArray(editingProduct.variations) && editingProduct.variations.length > 0) {
         setVariations(
           editingProduct.variations.map((v) => ({
             id: v.id,

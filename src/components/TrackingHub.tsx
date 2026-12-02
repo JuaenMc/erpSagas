@@ -76,49 +76,47 @@ export const TrackingHub: React.FC<TrackingHubProps> = ({ orders, setOrders }) =
   const handleSyncOrderTracking = (orderId: string) => {
     setSyncingTrackingId(orderId);
     setTimeout(() => {
-      setOrders((prev) =>
-        prev.map((ord) => {
-          if (ord.id !== orderId) return ord;
+      const targetOrder = orders.find((ord) => ord.id === orderId);
+      if (targetOrder) {
+        // Se estiver postado, avança para em trânsito; se em trânsito, avança para saiu para entrega
+        let nextStatus: DeliveryStatus = targetOrder.deliveryStatus;
+        if (targetOrder.deliveryStatus === 'PENDENTE') nextStatus = 'POSTADO';
+        else if (targetOrder.deliveryStatus === 'POSTADO') nextStatus = 'EM_TRANSITO';
+        else if (targetOrder.deliveryStatus === 'EM_TRANSITO') nextStatus = 'SAIU_ENTREGA';
 
-          // Se estiver postado, avança para em trânsito; se em trânsito, avança para saiu para entrega
-          let nextStatus: DeliveryStatus = ord.deliveryStatus;
-          if (ord.deliveryStatus === 'PENDENTE') nextStatus = 'POSTADO';
-          else if (ord.deliveryStatus === 'POSTADO') nextStatus = 'EM_TRANSITO';
-          else if (ord.deliveryStatus === 'EM_TRANSITO') nextStatus = 'SAIU_ENTREGA';
+        const newEvent = {
+          id: `ev-${Date.now()}`,
+          orderId: targetOrder.id,
+          timestamp: new Date().toISOString(),
+          location: 'Centro de Distribuição / Hub Metropolitano SP',
+          description: `Atualização de rastreio em tempo real via API da transportadora: Status ${nextStatus}`,
+          status: nextStatus,
+        };
 
-          const newEvent = {
-            id: `ev-${Date.now()}`,
-            orderId: ord.id,
-            timestamp: new Date().toISOString(),
-            location: 'Centro de Distribuição / Hub Metropolitano SP',
-            description: `Atualização de rastreio em tempo real via API da transportadora: Status ${nextStatus}`,
-            status: nextStatus,
-          };
-
-          const updatedPackages = (ord.packages || []).map((pkg, idx) => {
+        const updatedPackages = (Array.isArray(targetOrder.packages) ? targetOrder.packages : []).map(
+          (pkg, idx) => {
             if (idx === 0) {
               return {
                 ...pkg,
                 currentStatus: nextStatus,
-                events: [newEvent, ...pkg.events],
+                events: [newEvent, ...(Array.isArray(pkg.events) ? pkg.events : [])],
               };
             }
             return pkg;
-          });
-
-          const updatedOrder: Order = {
-            ...ord,
-            deliveryStatus: nextStatus,
-            packages: updatedPackages.length > 0 ? updatedPackages : ord.packages,
-          };
-
-          if (selectedOrder && selectedOrder.id === orderId) {
-            setSelectedOrder(updatedOrder);
           }
+        );
 
-          return updatedOrder;
-        })
-      );
+        const updatedOrder: Order = {
+          ...targetOrder,
+          deliveryStatus: nextStatus,
+          packages: updatedPackages.length > 0 ? updatedPackages : targetOrder.packages,
+        };
+
+        setOrders((prev) => prev.map((ord) => (ord.id === orderId ? updatedOrder : ord)));
+        setSelectedOrder((prevSelected) =>
+          prevSelected && prevSelected.id === orderId ? updatedOrder : prevSelected
+        );
+      }
       setSyncingTrackingId(null);
     }, 1000);
   };
@@ -212,8 +210,8 @@ export const TrackingHub: React.FC<TrackingHubProps> = ({ orders, setOrders }) =
 
         <div className="flex items-center gap-2">
           <button
-            onClick={() => handleSyncOrderTracking(orders[0]?.id || '')}
-            disabled={!!syncingTrackingId}
+            onClick={() => orders[0]?.id && handleSyncOrderTracking(orders[0].id)}
+            disabled={!!syncingTrackingId || orders.length === 0}
             className="flex items-center gap-1.5 px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white font-bold text-xs shadow-md transition-colors cursor-pointer disabled:opacity-50"
           >
             <RefreshCw className={`w-4 h-4 ${syncingTrackingId ? 'animate-spin' : ''}`} />
@@ -367,7 +365,7 @@ export const TrackingHub: React.FC<TrackingHubProps> = ({ orders, setOrders }) =
                             {getChannelTag(order.channel)}
                           </div>
                           <span className="text-[11px] text-stone-500 font-mono block">
-                            R$ {order.total.toFixed(2)} • {order.items.length} itens
+                            R$ {Number(order.total || 0).toFixed(2)} • {(order.items || []).length} itens
                           </span>
                         </div>
                       </td>
@@ -544,7 +542,7 @@ export const TrackingHub: React.FC<TrackingHubProps> = ({ orders, setOrders }) =
                         carrier: selectedOrder.carrierService,
                         service: selectedOrder.carrierService,
                         weightKg: 0.5,
-                        itemsCount: selectedOrder.items.length,
+                        itemsCount: (selectedOrder.items || []).length,
                         currentStatus: selectedOrder.deliveryStatus,
                         events: selectedOrder.trackingEvents || [],
                       };

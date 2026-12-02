@@ -32,7 +32,7 @@ router.get('/', optionalAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'GetAddressesError',
-      message: error.message || 'Falha ao buscar endereços.',
+      message: 'Falha ao buscar endereços.',
     });
   }
 });
@@ -99,7 +99,7 @@ router.post('/', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'CreateAddressError',
-      message: error.message || 'Falha ao cadastrar endereço.',
+      message: 'Falha ao cadastrar endereço.',
     });
   }
 });
@@ -112,6 +112,13 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
     const userId = req.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Usuário não autenticado.' });
+    }
+    const ownedAddress = await prisma.address.findFirst({ where: { id, OR: [{ userId }, { customerId: userId }] } });
+    if (!ownedAddress) {
+      return res.status(404).json({ success: false, error: 'NotFoundError', message: 'Endereço não encontrado para este usuário.' });
+    }
     const {
       label,
       recipientName,
@@ -158,7 +165,7 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'UpdateAddressError',
-      message: error.message || 'Falha ao atualizar endereço.',
+      message: 'Falha ao atualizar endereço.',
     });
   }
 });
@@ -170,9 +177,15 @@ router.put('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
 router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
   try {
     const { id } = req.params;
-    await prisma.address.delete({
-      where: { id },
-    });
+    const userId = req.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Usuário não autenticado.' });
+    }
+    const ownedAddress = await prisma.address.findFirst({ where: { id, OR: [{ userId }, { customerId: userId }] } });
+    if (!ownedAddress) {
+      return res.status(404).json({ success: false, error: 'NotFoundError', message: 'Endereço não encontrado para este usuário.' });
+    }
+    await prisma.address.delete({ where: { id: ownedAddress.id } });
 
     return res.status(200).json({
       success: true,
@@ -182,7 +195,7 @@ router.delete('/:id', requireAuth, async (req: AuthRequest, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'DeleteAddressError',
-      message: error.message || 'Falha ao remover endereço.',
+      message: 'Falha ao remover endereço.',
     });
   }
 });

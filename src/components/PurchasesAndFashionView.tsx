@@ -38,83 +38,36 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
   const [activeSubTab, setActiveSubTab] = useState<'compras' | 'fashion_bi' | 'suporte'>('compras');
 
   // Módulo 19: Pedidos de Compra & Fornecedores
-  const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrderItem[]>([
-    {
-      id: 'po-1',
-      poNumber: 'PC-2041',
-      supplierName: 'Confecções Santa Inês Ltda',
-      leadTimeDays: 7,
-      sku: 'VEST-FLORAL-04',
-      variationLabel: 'Vestido Floral Infantil · Tam 4',
-      quantity: 40,
-      unitCost: 18.5,
-      status: 'Enviado',
-    },
-    {
-      id: 'po-2',
-      poNumber: 'PC-2042',
-      supplierName: 'Malharia Sul Têxtil S/A',
-      leadTimeDays: 10,
-      sku: 'VEST-MIDI-M',
-      variationLabel: 'Vestido Midi Canelado · Tam M',
-      quantity: 35,
-      unitCost: 27.5,
-      status: 'Rascunho',
-    },
-    {
-      id: 'po-3',
-      poNumber: 'PC-2039',
-      supplierName: 'Jeans & Cia Indústria',
-      leadTimeDays: 5,
-      sku: 'JARD-UNIS-06',
-      variationLabel: 'Jardineira Jeans Infantil · Tam 6',
-      quantity: 25,
-      unitCost: 21.0,
-      status: 'Recebimento Parcial',
-    },
-  ]);
+  const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrderItem[]>([]);
 
   // Módulo 21: Comentários internos e Tickets Unificados
-  const [orderComments, setOrderComments] = useState([
-    {
-      id: 'comm-1',
-      orderNumber: 'PED-98241',
-      author: 'Carla (Financeiro)',
-      text: '@Marcos conferir embalagem de presente solicitada pela cliente neste combo.',
-      time: 'Há 25 min',
-    },
-    {
-      id: 'comm-2',
-      orderNumber: 'PED-98245',
-      author: 'Marcos (Expedição)',
-      text: '@Juliana pacote 2 despachado hoje via Sedex com código atualizado.',
-      time: 'Há 1 hora',
-    },
-  ]);
+  const [orderComments, setOrderComments] = useState<
+    Array<{ id: string; orderNumber: string; author: string; text: string; time: string }>
+  >([]);
   const [newCommentText, setNewCommentText] = useState('');
-  const [selectedOrderForComment, setSelectedOrderForComment] = useState('PED-98241');
+  const [selectedOrderForComment, setSelectedOrderForComment] = useState('');
   const [accountingExportFeedback, setAccountingExportFeedback] = useState(false);
 
-  // Sugestões de reposição por variação (SKU)
+  // Sugestões de reposição por variação (SKU) com base no estoque de segurança real
   const replenishmentSuggestions = products
     .flatMap((p) =>
-      p.variations.map((v) => {
-        const dailyVelocity = 2.4;
+      (p.variations || []).map((v) => {
         const safetyStock = 12;
-        const suggestedQty = Math.max(0, Math.round(dailyVelocity * 15 + safetyStock - v.stockReal));
+        const currentStock = Number(v.stockReal || 0);
+        const suggestedQty = Math.max(0, safetyStock - currentStock);
         return {
           productTitle: p.title,
           sku: v.sku,
           color: v.color,
           size: v.size,
-          currentStock: v.stockReal,
+          currentStock,
           safetyStock,
           suggestedQty,
-          unitCost: v.costPrice,
+          unitCost: Number(v.costPrice ?? p.costPrice ?? 0),
         };
       })
     )
-    .filter((s) => s.currentStock <= 20)
+    .filter((s) => s.currentStock < s.safetyStock)
     .slice(0, 5);
 
   const handleReceiveStockFromPO = (po: PurchaseOrderItem) => {
@@ -124,8 +77,8 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
     setProducts((prev) =>
       prev.map((p) => ({
         ...p,
-        variations: p.variations.map((v) =>
-          v.sku === po.sku ? { ...v, stockReal: v.stockReal + po.quantity } : v
+        variations: (Array.isArray(p.variations) ? p.variations : []).map((v) =>
+          v.sku === po.sku ? { ...v, stockReal: Number(v.stockReal || 0) + po.quantity } : v
         ),
       }))
     );
@@ -225,7 +178,14 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
-                  {replenishmentSuggestions.map((sug) => (
+                  {replenishmentSuggestions.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-stone-500">
+                        0 registros — Nenhuma variação abaixo do estoque mínimo no banco de dados.
+                      </td>
+                    </tr>
+                  ) : (
+                    replenishmentSuggestions.map((sug) => (
                     <tr key={sug.sku} className="hover:bg-stone-50">
                       <td className="py-3 px-3 font-mono font-bold text-stone-900">{sug.sku}</td>
                       <td className="py-3 px-3 text-stone-700">
@@ -250,7 +210,8 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
                         </button>
                       </td>
                     </tr>
-                  ))}
+                  ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -276,7 +237,14 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
-                  {purchaseOrders.map((po) => (
+                  {purchaseOrders.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-stone-500">
+                        0 registros — Nenhum pedido de compra cadastrado.
+                      </td>
+                    </tr>
+                  ) : (
+                    purchaseOrders.map((po) => (
                     <tr key={po.id} className="hover:bg-stone-50">
                       <td className="py-3 px-3 font-mono font-bold text-stone-900">{po.poNumber}</td>
                       <td className="py-3 px-3">
@@ -313,7 +281,8 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
                         )}
                       </td>
                     </tr>
-                  ))}
+                  ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -336,46 +305,8 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
                 </p>
               </div>
 
-              <div className="space-y-3 text-xs">
-                {[
-                  {
-                    sku: 'VEST-MIDI-M',
-                    title: 'Vestido Midi Canelado · Tamanho M',
-                    returnRate: '14,2%',
-                    reason: 'Ficou apertado no busto (Forma pequena)',
-                    recommendation: 'Recomendação: Ajustar tabela de medidas do tamanho M (-2cm busto).',
-                  },
-                  {
-                    sku: 'JARD-UNIS-06',
-                    title: 'Jardineira Infantil Jeans · Tamanho 6',
-                    returnRate: '6,8%',
-                    reason: 'Comprimento da alça curto',
-                    recommendation: 'Recomendação: Revisar regulador de alça com o fornecedor.',
-                  },
-                  {
-                    sku: 'CAM-LINHO-G',
-                    title: 'Camisa Masculina Linho · Tamanho G',
-                    returnRate: '2,1%',
-                    reason: 'Troca por cor diferente',
-                    recommendation: 'Modelagem aprovada (abaixo da média de 4%).',
-                  },
-                ].map((item) => (
-                  <div
-                    key={item.sku}
-                    className="p-3.5 rounded-xl bg-stone-50 border border-stone-200 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-stone-900">{item.title}</span>
-                      <span className="font-mono font-bold text-rose-600">
-                        Taxa devolução: {item.returnRate}
-                      </span>
-                    </div>
-                    <p className="text-stone-600">
-                      <strong>Motivo principal:</strong> {item.reason}
-                    </p>
-                    <p className="text-stone-800 font-semibold">{item.recommendation}</p>
-                  </div>
-                ))}
+              <div className="p-6 rounded-xl border border-dashed border-stone-300 text-center text-xs text-stone-500">
+                0 registros — Nenhuma devolução por tamanho registrada no banco de dados.
               </div>
             </div>
 
@@ -390,39 +321,8 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
                 </p>
               </div>
 
-              <div className="space-y-3 text-xs">
-                {[
-                  {
-                    sku: 'CONJ-MOLET-06',
-                    name: 'Conjunto Moletom Flanelado · Tam 6',
-                    daysIdle: 64,
-                    stockLocked: 'R$ 1.708,10 (19 un.)',
-                    markdownSuggestion: 'Sugerido: −20% (De R$ 89,90 por R$ 71,90) ou incluir no Combo 3 por R$ 100',
-                  },
-                  {
-                    sku: 'CAM-LINHO-P',
-                    name: 'Camisa Linho Manga Curta · Tam P',
-                    daysIdle: 72,
-                    stockLocked: 'R$ 1.198,80 (12 un.)',
-                    markdownSuggestion: 'Sugerido: −30% na Oferta Relâmpago de Fim de Semana',
-                  },
-                ].map((idle) => (
-                  <div
-                    key={idle.sku}
-                    className="p-3.5 rounded-xl bg-amber-50/50 border border-amber-200 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-stone-900">{idle.name}</span>
-                      <span className="font-mono font-bold text-amber-800">
-                        {idle.daysIdle} dias sem giro
-                      </span>
-                    </div>
-                    <p className="text-stone-600">
-                      Capital imobilizado: <strong>{idle.stockLocked}</strong>
-                    </p>
-                    <p className="text-emerald-800 font-semibold">{idle.markdownSuggestion}</p>
-                  </div>
-                ))}
+              <div className="p-6 rounded-xl border border-dashed border-stone-300 text-center text-xs text-stone-500">
+                0 registros — Nenhum produto sem giro há 60+ dias identificado.
               </div>
             </div>
           </div>
@@ -444,22 +344,9 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
                 </thead>
                 <tbody className="divide-y divide-stone-100">
                   <tr>
-                    <td className="py-3 px-4 font-bold text-stone-900">App Próprio sagas.moda</td>
-                    <td className="py-3 px-4 text-right font-mono">R$ 118,40</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-emerald-700">42,8%</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-stone-900">R$ 412,00</td>
-                  </tr>
-                  <tr>
-                    <td className="py-3 px-4 font-bold text-stone-900">Shopee Brasil (Convertido p/ App via Encarte)</td>
-                    <td className="py-3 px-4 text-right font-mono">R$ 68,90</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-stone-700">24,5%</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-stone-900">R$ 198,50</td>
-                  </tr>
-                  <tr>
-                    <td className="py-3 px-4 font-bold text-stone-900">Mercado Livre</td>
-                    <td className="py-3 px-4 text-right font-mono">R$ 104,20</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-stone-700">19,0%</td>
-                    <td className="py-3 px-4 text-right font-mono font-bold text-stone-900">R$ 215,00</td>
+                    <td colSpan={4} className="py-8 text-center text-stone-500">
+                      0 registros — Histórico de recompra será calculado automaticamente com base nos pedidos reais.
+                    </td>
                   </tr>
                 </tbody>
               </table>
@@ -479,20 +366,18 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
               </h3>
 
               <form onSubmit={handleAddComment} className="flex gap-2 text-xs">
-                <select
+                <input
+                  type="text"
                   value={selectedOrderForComment}
                   onChange={(e) => setSelectedOrderForComment(e.target.value)}
-                  className="px-2.5 py-2 rounded-lg border border-stone-300 bg-stone-50 font-mono font-bold"
-                >
-                  <option value="PED-98241">PED-98241</option>
-                  <option value="PED-98242">PED-98242</option>
-                  <option value="PED-98245">PED-98245</option>
-                </select>
+                  placeholder="Nº Pedido"
+                  className="w-32 px-2.5 py-2 rounded-lg border border-stone-300 bg-stone-50 font-mono font-bold text-stone-900"
+                />
                 <input
                   type="text"
                   value={newCommentText}
                   onChange={(e) => setNewCommentText(e.target.value)}
-                  placeholder="Digite uma anotação ou mencione @Marcos, @Carla..."
+                  placeholder="Digite uma anotação ou mencione @equipe..."
                   className="flex-1 px-3 py-2 rounded-lg border border-stone-300 text-stone-900"
                 />
                 <button
@@ -504,17 +389,23 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
               </form>
 
               <div className="space-y-2.5 text-xs">
-                {orderComments.map((c) => (
-                  <div key={c.id} className="p-3 rounded-lg bg-stone-50 border border-stone-200 space-y-1">
-                    <div className="flex items-center justify-between text-stone-500">
-                      <span className="font-bold text-stone-900">
-                        {c.orderNumber} · {c.author}
-                      </span>
-                      <span>{c.time}</span>
-                    </div>
-                    <p className="text-stone-700">{c.text}</p>
+                {orderComments.length === 0 ? (
+                  <div className="p-6 rounded-lg border border-dashed border-stone-300 text-center text-stone-500">
+                    0 registros — Nenhum comentário interno registrado.
                   </div>
-                ))}
+                ) : (
+                  orderComments.map((c) => (
+                    <div key={c.id} className="p-3 rounded-lg bg-stone-50 border border-stone-200 space-y-1">
+                      <div className="flex items-center justify-between text-stone-500">
+                        <span className="font-bold text-stone-900">
+                          {c.orderNumber || 'Geral'} · {c.author}
+                        </span>
+                        <span>{c.time}</span>
+                      </div>
+                      <p className="text-stone-700">{c.text}</p>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
 
@@ -524,35 +415,8 @@ export const PurchasesAndFashionView: React.FC<PurchasesAndFashionViewProps> = (
                 Atendimento Unificado (Shopee, Mercado Livre & WhatsApp)
               </h3>
 
-              <div className="space-y-2.5 text-xs">
-                {[
-                  {
-                    id: 'tk-1',
-                    channel: 'Mercado Livre — Pós-Venda',
-                    order: 'PED-98243',
-                    customer: 'Rodrigo Fontes',
-                    question: 'Posso trocar a camisa tamanho G por GG caso fique justa?',
-                    sla: 'Responder em 42 min',
-                  },
-                  {
-                    id: 'tk-2',
-                    channel: 'WhatsApp Oficial',
-                    order: 'PED-98241',
-                    customer: 'Juliana Beatriz',
-                    question: 'Meu combo já saiu para entrega hoje?',
-                    sla: 'Responder em 1h 15m',
-                  },
-                ].map((tk) => (
-                  <div key={tk.id} className="p-3.5 rounded-lg border border-stone-200 space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <span className="font-bold text-stone-900">
-                        {tk.customer} ({tk.order}) — {tk.channel}
-                      </span>
-                      <span className="font-semibold text-amber-700">{tk.sla}</span>
-                    </div>
-                    <p className="text-stone-600">"{tk.question}"</p>
-                  </div>
-                ))}
+              <div className="p-6 rounded-lg border border-dashed border-stone-300 text-center text-xs text-stone-500">
+                0 registros — Nenhum ticket de suporte aberto no momento.
               </div>
             </div>
           </div>

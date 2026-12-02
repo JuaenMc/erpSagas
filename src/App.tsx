@@ -16,43 +16,26 @@ import { AutomationEngineView } from './components/AutomationEngineView';
 import { PurchasesAndFashionView } from './components/PurchasesAndFashionView';
 import { AIIntegrations } from './pages/AIIntegrations';
 import { Search, ArrowRight } from 'lucide-react';
-import {
-  INITIAL_COMBOS,
-  INITIAL_FLASH_SALES,
-  INITIAL_LOGS,
-} from './data/mockData';
 import { ComboRuleModel, FlashSaleModel, Order, IntegrationLog, MarketplaceChannel } from './types';
 import { useProducts } from './hooks/useProducts';
 import apiClient from './services/apiClient';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
-  const { products, setProducts } = useProducts();
-  const [combos, setCombos] = useState<ComboRuleModel[]>(INITIAL_COMBOS);
-  const [flashSales, setFlashSales] = useState<FlashSaleModel[]>(INITIAL_FLASH_SALES);
+  const [authLoading, setAuthLoading] = useState(true);
+  const [isAuthenticated, setIsAuthenticated] = useState(false);
+  const { products, setProducts } = useProducts(isAuthenticated);
+  const [combos, setCombos] = useState<ComboRuleModel[]>([]);
+  const [flashSales, setFlashSales] = useState<FlashSaleModel[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
-  const [logs, setLogs] = useState<IntegrationLog[]>(INITIAL_LOGS);
+  const [logs, setLogs] = useState<IntegrationLog[]>([]);
   const [isCommandPaletteOpen, setIsCommandPaletteOpen] = useState(false);
   const [commandSearch, setCommandSearch] = useState('');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
 
-  const [savedSegments, setSavedSegments] = useState<SavedSegment[]>([
-    {
-      id: 'seg-1',
-      name: 'Curva A — Infantil',
-      entity: 'produtos',
-      query: 'categoria:Infantil',
-      logicOperator: 'E',
-      conditionsCount: 1,
-    },
-    {
-      id: 'seg-2',
-      name: 'Margem abaixo de 30%',
-      entity: 'produtos',
-      query: 'margem:<30',
-      logicOperator: 'E',
-      conditionsCount: 1,
-    },
-  ]);
+  const [savedSegments, setSavedSegments] = useState<SavedSegment[]>([]);
 
   // Atalho global Ctrl+K / Cmd+K
   useEffect(() => {
@@ -68,6 +51,51 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
+
+  useEffect(() => {
+    async function validateAdminSession() {
+      const token = localStorage.getItem('sagas_admin_token');
+      if (!token) {
+        setIsAuthenticated(false);
+        setAuthLoading(false);
+        return;
+      }
+      try {
+        const me = await apiClient.get<any>('/api/auth/me');
+        if (me?.user?.role === 'ADMIN' || me?.user?.role === 'SUPER_ADMIN') {
+          setIsAuthenticated(true);
+        } else {
+          localStorage.removeItem('sagas_admin_token');
+          setIsAuthenticated(false);
+        }
+      } catch {
+        localStorage.removeItem('sagas_admin_token');
+        setIsAuthenticated(false);
+      } finally {
+        setAuthLoading(false);
+      }
+    }
+    void validateAdminSession();
+  }, []);
+
+  async function handleAdminLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setLoginError('');
+    try {
+      const result = await apiClient.post<any>('/api/auth/login', {
+        email: loginEmail,
+        password: loginPassword,
+      });
+      if (!result?.token || !['ADMIN', 'SUPER_ADMIN'].includes(result?.user?.role)) {
+        setLoginError('Acesso restrito a administradores.');
+        return;
+      }
+      localStorage.setItem('sagas_admin_token', result.token);
+      setIsAuthenticated(true);
+    } catch (error: any) {
+      setLoginError(error?.message || 'E-mail ou senha inválidos.');
+    }
+  }
 
   function mapBackendOrderToErpOrder(raw: any): Order {
     let erpStatus: Order['status'] = 'PENDING_PAYMENT';
@@ -87,29 +115,31 @@ export default function App() {
       orderNumber: raw.orderNumber,
       channel: (raw.channel as MarketplaceChannel) || 'APP_SAGAS',
       channelOrderId: raw.externalOrderId || raw.orderNumber,
+      customerId: raw.customerId || raw.customer?.id || undefined,
       customerName: raw.customerName || raw.customer?.fullName || 'Cliente SAGAS',
-      customerDoc: '***.***.***-**',
+      customerEmail: raw.customerEmail || raw.customer?.email || undefined,
+      customerDoc: raw.customerDoc || raw.customer?.cpf || '',
       customerPhone: raw.customerPhone || raw.customer?.phone,
       shippingAddress: {
-        street: raw.address?.street || 'Av. Paulista',
-        number: raw.address?.number || '1578',
+        street: raw.address?.street || '',
+        number: raw.address?.number || '',
         complement: raw.address?.complement || undefined,
-        neighborhood: raw.address?.neighborhood || 'Bela Vista',
-        city: raw.address?.city || 'São Paulo',
-        state: raw.address?.state || 'SP',
-        zipCode: raw.address?.zipCode || '01310-200',
+        neighborhood: raw.address?.neighborhood || '',
+        city: raw.address?.city || '',
+        state: raw.address?.state || '',
+        zipCode: raw.address?.cep || raw.address?.zipCode || '',
       },
-      carrierService: 'CORREIOS_SEDEX',
-      items: (raw.items || []).map((it: any, idx: number) => ({
+      carrierService: raw.shippingMethod || 'CORREIOS_PAC',
+      items: (Array.isArray(raw.items) ? raw.items : []).map((it: any, idx: number) => ({
         id: it.id || `it-${idx}`,
         productId: it.productId || it.variationId || `prod-${idx}`,
         productName: it.name || it.productTitle || it.title || 'Peça SAGAS',
-        sku: it.sku || `SKU-${idx}`,
+        sku: it.sku || '',
         size: it.size || 'Único',
         color: it.color || 'Padrão',
         quantity: Number(it.quantity || 1),
-        originalUnitPrice: Number(it.unitPrice || 49.9),
-        finalUnitPrice: Number(it.unitPrice || 49.9),
+        originalUnitPrice: Number(it.unitPrice || 0),
+        finalUnitPrice: Number(it.unitPrice || 0),
         discountAllocated: 0,
       })),
       subtotal:
@@ -122,24 +152,62 @@ export default function App() {
       status: erpStatus,
       backendStatus: raw.status,
       createdAt: raw.createdAt || new Date().toISOString(),
-      trackingNumber:
-        raw.trackingCode || `BR${(raw.orderNumber || '').replace(/\D/g, '') || '94820184'}SP`,
+      trackingNumber: raw.trackingCode || '',
       trackingCode: raw.trackingCode || undefined,
       deliveryStatus,
       labelPrinted: ['PACKED', 'SHIPPED', 'DELIVERED'].includes(raw.status),
     };
   }
 
-  // Carregar dados reais do banco Neon no carregamento
+  function mapBackendComboToModel(raw: any): ComboRuleModel {
+    const fixedIds = Array.isArray(raw.fixedProductIds)
+      ? raw.fixedProductIds
+      : Array.isArray(raw.fixedVariationIds)
+      ? raw.fixedVariationIds
+      : [];
+
+    return {
+      id: raw.id,
+      name: raw.name || '',
+      tag: raw.tag || raw.name || '',
+      type: raw.type || 'FIXED_PRICE',
+      requiredQuantity: Number(raw.requiredQuantity || 3),
+      paidQuantity:
+        raw.paidQuantity !== undefined && raw.paidQuantity !== null
+          ? Number(raw.paidQuantity)
+          : undefined,
+      bundlePrice: Number(raw.bundlePrice || 0),
+      eligibleCategoryIds: Array.isArray(raw.eligibleCategoryIds)
+        ? raw.eligibleCategoryIds
+        : [],
+      fixedProductIds: fixedIds,
+      channelScope: raw.channelScope || 'ALL_CHANNELS',
+      active: raw.active !== undefined ? Boolean(raw.active) : Boolean(raw.isActive),
+      priority: Number(raw.priority || 1),
+      description: raw.description || '',
+      totalOrdersGenerated: Number(raw.totalOrdersGenerated || 0),
+      marginEstimatedPercent:
+        raw.marginEstimatedPercent !== undefined
+          ? Number(raw.marginEstimatedPercent)
+          : raw.estimatedMarginPct !== undefined
+          ? Number(raw.estimatedMarginPct)
+          : undefined,
+    };
+  }
+
+  // Carregar dados reais do banco Neon após autenticação administrativa
   useEffect(() => {
+    if (!isAuthenticated) {
+      setOrders([]);
+      setCombos([]);
+      return;
+    }
+
     async function loadRealData() {
       try {
         const resOrders = await apiClient.get<any>('/api/orders');
         const rawList = Array.isArray(resOrders) ? resOrders : resOrders?.data || [];
-        if (Array.isArray(rawList)) {
-          const mapped = rawList.map(mapBackendOrderToErpOrder);
-          setOrders(mapped);
-        }
+        setOrders(Array.isArray(rawList) ? rawList.map(mapBackendOrderToErpOrder) : []);
       } catch {
         setOrders([]);
       }
@@ -147,15 +215,13 @@ export default function App() {
       try {
         const resCombos = await apiClient.get<any>('/api/combos');
         const rawCombos = Array.isArray(resCombos) ? resCombos : resCombos?.data || [];
-        if (Array.isArray(rawCombos) && rawCombos.length > 0) {
-          setCombos(rawCombos);
-        }
+        setCombos(Array.isArray(rawCombos) ? rawCombos.map(mapBackendComboToModel) : []);
       } catch {
-        // mantém inicial
+        setCombos([]);
       }
     }
-    loadRealData();
-  }, []);
+    void loadRealData();
+  }, [isAuthenticated]);
 
   const pendingLabelsCount = orders.filter((o) => !o.labelPrinted).length;
   const activeCombosCount = combos.filter((c) => c.active).length;
@@ -165,17 +231,18 @@ export default function App() {
 
     setProducts((prevProds) =>
       prevProds.map((p) => {
-        const orderItem = newOrder.items.find((i) => i.productId === p.id);
+        const safeItems = Array.isArray(newOrder.items) ? newOrder.items : [];
+        const orderItem = safeItems.find((i) => i.productId === p.id);
         if (!orderItem) return p;
 
         return {
           ...p,
-          variations: p.variations.map((v) =>
+          variations: (Array.isArray(p.variations) ? p.variations : []).map((v) =>
             v.sku === orderItem.sku
               ? {
                   ...v,
-                  stockReserved: v.stockReserved + orderItem.quantity,
-                  stockReal: Math.max(0, v.stockReal - orderItem.quantity),
+                  stockReserved: Number(v.stockReserved || 0) + orderItem.quantity,
+                  stockReal: Math.max(0, Number(v.stockReal || 0) - orderItem.quantity),
                 }
               : v
           ),
@@ -227,6 +294,40 @@ export default function App() {
     architecture: { group: 'Automações & Canais', title: 'Arquitetura & Documentação' },
   };
 
+  if (authLoading) {
+    return <div className="min-h-screen flex items-center justify-center">Validando acesso...</div>;
+  }
+
+  if (!isAuthenticated) {
+    return (
+      <div className="min-h-screen bg-stone-100 flex items-center justify-center p-6">
+        <form onSubmit={handleAdminLogin} className="w-full max-w-sm bg-white border border-stone-200 rounded-2xl p-6 shadow-sm space-y-4">
+          <h1 className="text-xl font-bold text-stone-900">Acesso administrativo</h1>
+          {loginError && <p className="text-sm text-red-600">{loginError}</p>}
+          <input
+            type="email"
+            value={loginEmail}
+            onChange={(e) => setLoginEmail(e.target.value)}
+            placeholder="E-mail administrativo"
+            className="w-full h-11 px-3 border border-stone-300 rounded-lg"
+            required
+          />
+          <input
+            type="password"
+            value={loginPassword}
+            onChange={(e) => setLoginPassword(e.target.value)}
+            placeholder="Senha"
+            className="w-full h-11 px-3 border border-stone-300 rounded-lg"
+            required
+          />
+          <button type="submit" className="w-full h-11 bg-stone-900 text-white rounded-lg font-semibold">
+            Entrar
+          </button>
+        </form>
+      </div>
+    );
+  }
+
   return (
     <div className="min-h-screen bg-stone-100/70 text-stone-900 font-sans antialiased text-base flex flex-col lg:flex-row selection:bg-rose-500 selection:text-white">
       <Navbar
@@ -260,6 +361,16 @@ export default function App() {
               <kbd className="px-2 py-0.5 text-xs font-mono bg-white text-stone-600 rounded border border-stone-200 shadow-2xs">
                 Ctrl+K
               </kbd>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                localStorage.removeItem('sagas_admin_token');
+                setIsAuthenticated(false);
+              }}
+              className="px-3 py-2 rounded-lg border border-stone-300 text-sm"
+            >
+              Sair
             </button>
           </div>
         </header>

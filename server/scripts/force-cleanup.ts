@@ -2,6 +2,15 @@
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
 
+if (process.env.NODE_ENV === 'production') {
+  console.error('Destructive cleanup is blocked in production.');
+  process.exit(1);
+}
+if (process.env.ALLOW_DESTRUCTIVE_CLEANUP !== 'true' || !process.argv.includes('--confirm-destructive-wipe')) {
+  console.error('Destructive cleanup requires ALLOW_DESTRUCTIVE_CLEANUP=true and --confirm-destructive-wipe.');
+  process.exit(1);
+}
+
 const dbUrl = process.env.DATABASE_URL || '';
 if (!dbUrl || dbUrl.includes('localhost') || dbUrl.includes('127.0.0.1')) {
   console.error('❌ ERRO CRÍTICO: DATABASE_URL ausente ou apontando para localhost!');

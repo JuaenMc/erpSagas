@@ -1,5 +1,4 @@
 import { MarketplaceChannel, Product, ProductVariation } from '../types';
-import { INITIAL_PRODUCTS } from '../data/mockData';
 import {
   ChannelFeeConfigModel,
   ChannelProfitBreakdown,
@@ -188,25 +187,29 @@ export class ProfitCalculatorService {
   private feeConfigs: ChannelFeeConfigModel[];
 
   constructor(
-    initialProducts: Product[] = INITIAL_PRODUCTS,
+    initialProducts: Product[] = [],
     initialFeeConfigs: ChannelFeeConfigModel[] = DEFAULT_CHANNEL_FEE_CONFIGS
   ) {
-    this.products = [...initialProducts];
-    this.feeConfigs = [...initialFeeConfigs];
+    this.products = Array.isArray(initialProducts) ? [...initialProducts] : [];
+    this.feeConfigs = Array.isArray(initialFeeConfigs)
+      ? [...initialFeeConfigs]
+      : [...DEFAULT_CHANNEL_FEE_CONFIGS];
   }
 
   /**
    * Atualiza a lista de produtos em memória (ex: quando o usuário edita um produto na sessão).
    */
   public syncProducts(products: Product[]): void {
-    this.products = [...products];
+    this.products = Array.isArray(products) ? [...products] : [];
   }
 
   /**
    * Atualiza as configurações de taxas de canal em memória (ex: tela /config/taxas-canais).
    */
   public syncFeeConfigs(feeConfigs: ChannelFeeConfigModel[]): void {
-    this.feeConfigs = [...feeConfigs];
+    this.feeConfigs = Array.isArray(feeConfigs) && feeConfigs.length > 0
+      ? [...feeConfigs]
+      : [...DEFAULT_CHANNEL_FEE_CONFIGS];
   }
 
   /**
@@ -221,11 +224,12 @@ export class ProfitCalculatorService {
    * Caso seja um canal extra das constantes brasileiras (ex: 'SHEIN', 'AMAZON_BR', 'MAGALU'), converte para o modelo.
    */
   public resolveChannelFeeConfig(channelId: string): ChannelFeeConfigModel {
-    const normalized = channelId.trim().toUpperCase();
+    const safeChannelId = (channelId || '').trim();
+    const normalized = safeChannelId.toUpperCase();
 
     const existing = this.feeConfigs.find(
       (cfg) =>
-        cfg.id.toLowerCase() === channelId.trim().toLowerCase() ||
+        cfg.id.toLowerCase() === safeChannelId.toLowerCase() ||
         cfg.channel.toUpperCase() === normalized
     );
     if (existing) {
@@ -235,7 +239,7 @@ export class ProfitCalculatorService {
     const constantEntry =
       BRAZILIAN_MARKETPLACE_FEES[normalized] ||
       Object.values(BRAZILIAN_MARKETPLACE_FEES).find(
-        (item) => item.id.toLowerCase() === channelId.trim().toLowerCase()
+        (item) => item.id.toLowerCase() === safeChannelId.toLowerCase()
       );
 
     if (constantEntry) {
@@ -268,37 +272,51 @@ export class ProfitCalculatorService {
 
   /**
    * Localiza um produto (e opcionalmente sua variação) pelo `productId`, `masterSku` ou `variation.sku`.
+   * Nunca lança exceção quando o catálogo está vazio, o produto não existe ou `variations` é indefinido.
    */
   public resolveProductAndVariation(
-    productId: string,
-    variationIdOrSku?: string
-  ): { product: Product; variation?: ProductVariation } {
-    const query = productId.trim().toLowerCase();
+    productId?: string | null,
+    variationIdOrSku?: string | null
+  ): { product?: Product; variation?: ProductVariation } {
+    const safeProducts = Array.isArray(this.products) ? this.products.filter(Boolean) : [];
+    const query = (productId || '').trim().toLowerCase();
 
-    let product = this.products.find(
-      (p) =>
-        p.id.toLowerCase() === query ||
-        p.masterSku.toLowerCase() === query ||
-        p.variations.some(
-          (v) => v.id.toLowerCase() === query || v.sku.toLowerCase() === query
-        )
-    );
+    const product = query
+      ? safeProducts.find((p) => {
+          const pId = (p.id || '').toLowerCase();
+          const pSku = (p.masterSku || '').toLowerCase();
+          const pVariations = Array.isArray(p.variations) ? p.variations : [];
+          return (
+            pId === query ||
+            pSku === query ||
+            pVariations.some(
+              (v) =>
+                (v?.id || '').toLowerCase() === query ||
+                (v?.sku || '').toLowerCase() === query
+            )
+          );
+        })
+      : undefined;
 
     if (!product) {
-      // Fallback para o primeiro produto do catálogo caso seja chamado com ID de teste genérico
-      product = this.products[0];
+      return { product: undefined, variation: undefined };
     }
 
+    const variations = Array.isArray(product.variations) ? product.variations : [];
     let variation: ProductVariation | undefined;
     if (variationIdOrSku && variationIdOrSku !== 'BASE') {
       const varQuery = variationIdOrSku.trim().toLowerCase();
-      variation = product.variations.find(
-        (v) => v.id.toLowerCase() === varQuery || v.sku.toLowerCase() === varQuery
+      variation = variations.find(
+        (v) =>
+          (v?.id || '').toLowerCase() === varQuery ||
+          (v?.sku || '').toLowerCase() === varQuery
       );
-    } else {
+    } else if (query) {
       // Se o próprio productId passado era um SKU/ID de variação, seleciona-a automaticamente
-      variation = product.variations.find(
-        (v) => v.id.toLowerCase() === query || v.sku.toLowerCase() === query
+      variation = variations.find(
+        (v) =>
+          (v?.id || '').toLowerCase() === query ||
+          (v?.sku || '').toLowerCase() === query
       );
     }
 
@@ -324,37 +342,39 @@ export class ProfitCalculatorService {
     );
     const feeConfig = this.resolveChannelFeeConfig(channelId);
 
-    // Determina o CMV (prioridade: override > custo da variação > custo base do produto)
-    const cmv =
+    // Determina o CMV (prioridade: override > custo da variação > custo base do produto > 0)
+    const cmv = Number(
       options?.customCostPrice !== undefined
         ? options.customCostPrice
         : variation?.costPrice !== undefined
         ? variation.costPrice
-        : product.costPrice;
+        : product?.costPrice ?? 0
+    );
 
-    // Determina o preço de venda praticado no canal
-    const channelListing = product.channelListings?.[feeConfig.channel];
-    const sellingPrice =
+    // Determina o preço de venda praticado no canal (fallback seguro = 0 quando catálogo vazio)
+    const channelListing = product?.channelListings?.[feeConfig.channel];
+    const sellingPrice = Number(
       options?.customSellingPrice !== undefined
         ? options.customSellingPrice
         : variation?.price !== undefined && options?.variationIdOrSku && options.variationIdOrSku !== 'BASE'
         ? variation.price
         : channelListing?.channelPrice !== undefined && channelListing.channelPrice > 0
         ? channelListing.channelPrice
-        : product.basePrice;
+        : product?.basePrice ?? 0
+    );
 
     const breakdown = simulateChannelProfit(
-      cmv,
-      sellingPrice,
+      Number.isFinite(cmv) ? cmv : 0,
+      Number.isFinite(sellingPrice) ? sellingPrice : 0,
       feeConfig,
       options?.customTargetMarginPct
     );
 
     return {
       ...breakdown,
-      productId: product.id,
-      productTitle: product.title,
-      variationSku: variation?.sku || product.masterSku,
+      productId: product?.id ?? productId ?? '',
+      productTitle: product?.title ?? '',
+      variationSku: variation?.sku || product?.masterSku || options?.variationIdOrSku || '',
       channelId: feeConfig.channel,
     };
   }
@@ -384,12 +404,14 @@ export class ProfitCalculatorService {
     );
     const feeConfig = this.resolveChannelFeeConfig(channelId);
 
-    const cmv =
+    const rawCmv = Number(
       options?.customCostPrice !== undefined
         ? options.customCostPrice
         : variation?.costPrice !== undefined
         ? variation.costPrice
-        : product.costPrice;
+        : product?.costPrice ?? 0
+    );
+    const cmv = Number.isFinite(rawCmv) ? rawCmv : 0;
 
     const targetMarginPct =
       marginPct !== undefined ? marginPct : feeConfig.targetMarginPct;
@@ -412,9 +434,9 @@ export class ProfitCalculatorService {
       cmv > 0 ? Math.round(((suggestedPrice - cmv) / cmv) * 1000) / 10 : 0;
 
     return {
-      productId: product.id,
-      productTitle: product.title,
-      variationSku: variation?.sku || product.masterSku,
+      productId: product?.id ?? productId ?? '',
+      productTitle: product?.title ?? '',
+      variationSku: variation?.sku || product?.masterSku || options?.variationIdOrSku || '',
       channelId: feeConfig.channel,
       channelLabel: feeConfig.channelLabel,
       cmv,

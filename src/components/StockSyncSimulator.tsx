@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   RefreshCw,
   Zap,
@@ -14,6 +14,8 @@ import {
 import { Product, MarketplaceChannel, IntegrationLog } from '../types';
 import { processStockDeduction } from '../logic/combo-engine';
 
+const EMPTY_PRODUCTS: Product[] = [];
+
 interface StockSyncSimulatorProps {
   products: Product[];
   setProducts: React.Dispatch<React.SetStateAction<Product[]>>;
@@ -27,18 +29,40 @@ export const StockSyncSimulator: React.FC<StockSyncSimulatorProps> = ({
   logs,
   setLogs,
 }) => {
+  const safeProducts = useMemo(
+    () => (Array.isArray(products) ? products : EMPTY_PRODUCTS),
+    [products]
+  );
   const [selectedChannel, setSelectedChannel] = useState<MarketplaceChannel>('SHOPEE');
-  const [selectedSku, setSelectedSku] = useState<string>('VEST-FLORAL-04');
+  const [selectedSku, setSelectedSku] = useState<string>(
+    safeProducts[0]?.variations?.[0]?.sku || ''
+  );
   const [quantity, setQuantity] = useState<number>(2);
   const [isSimulating, setIsSimulating] = useState(false);
   const [traceSteps, setTraceSteps] = useState<Array<{ step: string; ms: number; status: 'ok' | 'running' }>>([]);
   const [syncSummary, setSyncSummary] = useState<string | null>(null);
 
+  const allVariations = useMemo(
+    () => safeProducts.flatMap((p) => (Array.isArray(p.variations) ? p.variations : [])),
+    [safeProducts]
+  );
+
+  useEffect(() => {
+    if (allVariations.length === 0) {
+      if (selectedSku !== '') setSelectedSku('');
+      return;
+    }
+    if (!allVariations.some((v) => v.sku === selectedSku)) {
+      setSelectedSku(allVariations[0]?.sku || '');
+    }
+  }, [allVariations, selectedSku]);
+
   // Find variation
-  let foundVar = products.flatMap(p => p.variations).find(v => v.sku === selectedSku);
-  const currentStock = foundVar?.stockReal || 20;
+  const foundVar = allVariations.find((v) => v.sku === selectedSku);
+  const currentStock = foundVar?.stockReal ?? 0;
 
   const handleSimulate = () => {
+    if (!selectedSku || !foundVar) return;
     setIsSimulating(true);
     setTraceSteps([]);
     setSyncSummary(null);
@@ -62,9 +86,9 @@ export const StockSyncSimulator: React.FC<StockSyncSimulatorProps> = ({
           setProducts(prev =>
             prev.map(p => ({
               ...p,
-              variations: p.variations.map(v =>
+              variations: (Array.isArray(p.variations) ? p.variations : []).map(v =>
                 v.sku === selectedSku
-                  ? { ...v, stockReal: Math.max(0, v.stockReal - quantity) }
+                  ? { ...v, stockReal: Math.max(0, Number(v.stockReal || 0) - quantity) }
                   : v
               ),
             }))
@@ -148,14 +172,19 @@ export const StockSyncSimulator: React.FC<StockSyncSimulatorProps> = ({
               <select
                 value={selectedSku}
                 onChange={e => setSelectedSku(e.target.value)}
-                className="w-full px-3 py-2 rounded-lg border border-stone-300 text-stone-900 font-mono focus:outline-emerald-500"
+                disabled={allVariations.length === 0}
+                className="w-full px-3 py-2 rounded-lg border border-stone-300 text-stone-900 font-mono focus:outline-emerald-500 disabled:bg-stone-100 disabled:text-stone-400"
               >
-                {products.flatMap(p =>
-                  p.variations.map(v => (
-                    <option key={v.sku} value={v.sku}>
-                      {v.sku} — {p.title} (Tam {v.size} - Estoque: {v.stockReal})
-                    </option>
-                  ))
+                {allVariations.length === 0 ? (
+                  <option value="">Nenhum SKU cadastrado no banco Neon</option>
+                ) : (
+                  safeProducts.flatMap(p =>
+                    (Array.isArray(p.variations) ? p.variations : []).map(v => (
+                      <option key={v.sku} value={v.sku}>
+                        {v.sku} — {p.title} (Tam {v.size} - Estoque: {v.stockReal})
+                      </option>
+                    ))
+                  )
                 )}
               </select>
             </div>
@@ -189,7 +218,7 @@ export const StockSyncSimulator: React.FC<StockSyncSimulatorProps> = ({
 
             <button
               onClick={handleSimulate}
-              disabled={isSimulating}
+              disabled={isSimulating || !selectedSku || allVariations.length === 0}
               className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-sm transition-all cursor-pointer disabled:opacity-50"
             >
               {isSimulating ? (

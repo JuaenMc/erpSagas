@@ -3,14 +3,14 @@ import { PrismaClient } from '@prisma/client';
 const prisma = new PrismaClient();
 
 async function main() {
-  const tables: Array<{ table_name: string }> = await prisma.$queryRawUnsafe(`
+  const tables = await prisma.$queryRaw<Array<{ table_name: string }>>`
     SELECT table_name 
     FROM information_schema.tables 
     WHERE table_schema = 'public' 
       AND table_type = 'BASE TABLE' 
       AND table_name != '_prisma_migrations'
     ORDER BY table_name;
-  `);
+  `;
 
   console.log(`\n========================================`);
   console.log(`📊 TOTAL DE TABELAS CRIADAS NO NEON: ${tables.length}`);

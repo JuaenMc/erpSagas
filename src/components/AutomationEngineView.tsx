@@ -67,78 +67,9 @@ interface AutomationEngineViewProps {
 export const AutomationEngineView: React.FC<AutomationEngineViewProps> = ({
   savedSegments,
 }) => {
-  const [rules, setRules] = useState<AutomationRule[]>([
-    {
-      id: 'rule-1',
-      name: 'Reposição Automática de Grade Infantil',
-      triggerCode: 'stock.below_min',
-      triggerLabel: 'Quando o estoque cair abaixo do mínimo',
-      segmentName: 'Curva A — Infantil',
-      actionLabel: 'Criar rascunho de Pedido de Compra para o fornecedor',
-      active: true,
-      runsCount: 18,
-    },
-    {
-      id: 'rule-2',
-      name: 'Trava de Segurança Contra Prejuízo no Canal',
-      triggerCode: 'margin.below_target',
-      triggerLabel: 'Quando a margem cair abaixo da meta do canal',
-      segmentName: 'Todos os Produtos Publicados',
-      actionLabel: 'Pausar anúncio no canal até revisão de preço',
-      active: true,
-      runsCount: 5,
-    },
-    {
-      id: 'rule-3',
-      name: 'Liquidação Inteligente de Giro Lento (60 dias)',
-      triggerCode: 'product.idle_60d',
-      triggerLabel: 'Quando o produto completar 60 dias sem vendas',
-      segmentName: 'Coleção Anterior',
-      actionLabel: 'Aplicar desconto de 25% e mover para vitrine Outlet',
-      active: true,
-      runsCount: 12,
-    },
-    {
-      id: 'rule-4',
-      name: 'Aviso de Rastreio no WhatsApp Pós-Postagem',
-      triggerCode: 'order.shipped',
-      triggerLabel: 'Quando o pacote for postado na transportadora',
-      segmentName: 'Pedidos App & Marketplaces',
-      actionLabel: 'Enviar link de rastreio por WhatsApp para a cliente',
-      active: true,
-      runsCount: 142,
-    },
-  ]);
+  const [rules, setRules] = useState<AutomationRule[]>([]);
 
-  const [logs, setLogs] = useState<AutomationExecutionLog[]>([
-    {
-      id: 'exec-1',
-      ruleId: 'rule-1',
-      ruleName: 'Reposição Automática de Grade Infantil',
-      timestamp: 'Hoje, 16:45',
-      targetDescription: 'VEST-FLORAL-04 (Estoque atingiu 8 un.)',
-      status: 'SUCCESS',
-      message: 'Rascunho de Pedido de Compra #PC-2041 gerado com 40 unidades.',
-    },
-    {
-      id: 'exec-2',
-      ruleId: 'rule-4',
-      ruleName: 'Aviso de Rastreio no WhatsApp Pós-Postagem',
-      timestamp: 'Hoje, 16:30',
-      targetDescription: 'Pedido #PED-98242 — Carolina Mendes',
-      status: 'SUCCESS',
-      message: 'Mensagem entregue com código SPXBR0491823901.',
-    },
-    {
-      id: 'exec-3',
-      ruleId: 'rule-2',
-      ruleName: 'Trava de Segurança Contra Prejuízo no Canal',
-      timestamp: 'Hoje, 15:10',
-      targetDescription: 'CAM-LINHO-G no Mercado Livre',
-      status: 'FAILED',
-      message: 'Tempo limite excedido ao comunicar pausa temporária na plataforma.',
-    },
-  ]);
+  const [logs, setLogs] = useState<AutomationExecutionLog[]>([]);
 
   const [newName, setNewName] = useState('');
   const [selectedTrigger, setSelectedTrigger] = useState<AutomationTriggerCode>('stock.below_min');
@@ -287,8 +218,13 @@ export const AutomationEngineView: React.FC<AutomationEngineViewProps> = ({
       </form>
 
       {/* Lista de Regras Ativas */}
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        {rules.map((rule) => (
+      {rules.length === 0 ? (
+        <div className="bg-white border border-dashed border-stone-300 rounded-xl p-8 text-center text-xs text-stone-500">
+          0 registros — Nenhuma regra de automação cadastrada. Use o formulário acima para criar a primeira regra.
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {rules.map((rule) => (
           <div
             key={rule.id}
             className={`bg-white border rounded-xl p-4 shadow-xs flex flex-col justify-between gap-3 ${
@@ -338,7 +274,8 @@ export const AutomationEngineView: React.FC<AutomationEngineViewProps> = ({
             </div>
           </div>
         ))}
-      </div>
+        </div>
+      )}
 
       {/* Histórico de Execuções com Botão Reprocessar */}
       <div className="bg-white border border-stone-200 rounded-xl overflow-hidden shadow-xs">
@@ -360,7 +297,14 @@ export const AutomationEngineView: React.FC<AutomationEngineViewProps> = ({
               </tr>
             </thead>
             <tbody className="divide-y divide-stone-100">
-              {logs.map((log) => (
+              {logs.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="py-8 text-center text-stone-500">
+                    0 registros — Nenhuma execução de automação registrada ainda.
+                  </td>
+                </tr>
+              ) : (
+                logs.map((log) => (
                 <tr key={log.id} className="hover:bg-stone-50">
                   <td className="py-3 px-4 font-mono text-stone-500">{log.timestamp}</td>
                   <td className="py-3 px-4 font-bold text-stone-900">{log.ruleName}</td>
@@ -394,7 +338,8 @@ export const AutomationEngineView: React.FC<AutomationEngineViewProps> = ({
                     )}
                   </td>
                 </tr>
-              ))}
+              ))
+              )}
             </tbody>
           </table>
         </div>

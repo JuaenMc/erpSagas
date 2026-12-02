@@ -49,7 +49,10 @@ type ProductWithRelations = Product & {
  * Converte um Product do Prisma (com variações e estoques) no formato DTO
  * plano e compatível tanto com o Admin ERP quanto com a loja SAGAS Mobile.
  */
-export function toStoreProductDto(product: ProductWithRelations): StoreProductDto {
+export function toStoreProductDto(
+  product: ProductWithRelations,
+  options: { includeInternalCost?: boolean } = {}
+): StoreProductDto {
   const variations = product.variations || [];
 
   // Coletar tamanhos e cores únicos
@@ -93,7 +96,7 @@ export function toStoreProductDto(product: ProductWithRelations): StoreProductDt
       stockPhysical: varPhysical,
       stockReserved: varReserved,
       price: varPrice,
-      costPrice: varCost,
+      costPrice: options.includeInternalCost ? varCost : undefined as any,
       barcodeEan13: v.barcodeEan13,
     };
   });
@@ -123,7 +126,7 @@ export function toStoreProductDto(product: ProductWithRelations): StoreProductDt
     description: product.description || '',
     price: lowestPrice,
     basePrice: basePriceNum,
-    costPrice: costPriceNum,
+    costPrice: options.includeInternalCost ? costPriceNum : undefined as any,
     sizes: Array.from(sizesSet),
     colors: Array.from(colorsSet),
     stock: totalStock,

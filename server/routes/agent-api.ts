@@ -1,9 +1,10 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient } from '@prisma/client';
+import { StockMovementType } from '@prisma/client';
 import crypto from 'crypto';
+import { prisma } from '../db';
+import { encryptPii } from '../utils/piiCrypto';
 
 const router = Router();
-const prisma = new PrismaClient();
 
 // ============================================================================
 // TIPOS E ESTADO DE CONFIGURAÇÃO M2M (AGENTIC COMMERCE)
@@ -59,58 +60,39 @@ function hashKey(key: string): string {
   return crypto.createHash('sha256').update(key).digest('hex');
 }
 
-const DEFAULT_AGENT_KEYS: AgentApiKey[] = [
-  {
-    id: 'agk-openai-operator',
-    name: 'OpenAI Operator / ChatGPT Shopping',
-    agentProvider: 'OpenAI',
-    keyPrefix: 'sg_agent_oai_',
-    apiKeyHash: hashKey('sg_agent_oai_live_9f8e7d6c5b4a3210'),
-    plainPreview: 'sg_agent_oai_live_9f8e...3210',
-    rateLimitPerMinute: 120,
+function maskKeyPreview(key: string): string {
+  if (!key || key.length <= 8) return '****';
+  if (key.length <= 16) return `${key.slice(0, 4)}...${key.slice(-2)}`;
+  return `${key.slice(0, 12)}...${key.slice(-4)}`;
+}
+
+function sanitizeAgentKey(k: AgentApiKey): Omit<AgentApiKey, 'apiKeyHash'> {
+  const { apiKeyHash: _omitted, ...publicKey } = k;
+  return publicKey;
+}
+
+const DEFAULT_AGENT_KEYS: AgentApiKey[] = [];
+
+let agentApiKeys: AgentApiKey[] = [...DEFAULT_AGENT_KEYS];
+if (process.env.NODE_ENV !== 'production' || process.env.AGENT_M2M_KEYS) {
+  const envKeys = (process.env.AGENT_M2M_KEYS || '').split(',').map((value) => value.trim()).filter(Boolean);
+  agentApiKeys = envKeys.map((key, index) => ({
+    id: `agk-env-${index + 1}`,
+    name: `M2M Agent ${index + 1}`,
+    agentProvider: 'M2M',
+    keyPrefix: key.length > 12 ? key.slice(0, 12) : '****',
+    apiKeyHash: hashKey(key),
+    plainPreview: maskKeyPreview(key),
+    rateLimitPerMinute: 20,
     allowAutonomousCheckout: true,
     maxOrderValueBrl: 1500,
     isActive: true,
-    requestsCount: 14,
-    ordersCreatedCount: 2,
-    lastUsedAt: new Date(Date.now() - 1000 * 60 * 18).toISOString(),
-    createdAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 7).toISOString(),
-  },
-  {
-    id: 'agk-perplexity-buy',
-    name: 'Perplexity Buy-With-Pro Agent',
-    agentProvider: 'Perplexity AI',
-    keyPrefix: 'sg_agent_pplx_',
-    apiKeyHash: hashKey('sg_agent_pplx_live_1a2b3c4d5e6f7890'),
-    plainPreview: 'sg_agent_pplx_live_1a2b...7890',
-    rateLimitPerMinute: 90,
-    allowAutonomousCheckout: true,
-    maxOrderValueBrl: 1000,
-    isActive: true,
-    requestsCount: 9,
-    ordersCreatedCount: 1,
-    lastUsedAt: new Date(Date.now() - 1000 * 60 * 42).toISOString(),
-    createdAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 5).toISOString(),
-  },
-  {
-    id: 'agk-google-gemini',
-    name: 'Google Gemini Commerce Extension',
-    agentProvider: 'Google DeepMind / Shopping Graph',
-    keyPrefix: 'sg_agent_ggl_',
-    apiKeyHash: hashKey('sg_agent_ggl_live_7c8d9e0f1a2b3c4d'),
-    plainPreview: 'sg_agent_ggl_live_7c8d...3c4d',
-    rateLimitPerMinute: 150,
-    allowAutonomousCheckout: true,
-    maxOrderValueBrl: 2000,
-    isActive: true,
-    requestsCount: 19,
-    ordersCreatedCount: 3,
-    lastUsedAt: new Date(Date.now() - 1000 * 60 * 7).toISOString(),
-    createdAt: new Date(Date.now() - 1000 * 60 * 60 * 24 * 10).toISOString(),
-  },
-];
-
-let agentApiKeys: AgentApiKey[] = [...DEFAULT_AGENT_KEYS];
+    requestsCount: 0,
+    ordersCreatedCount: 0,
+    lastUsedAt: null,
+    createdAt: new Date().toISOString(),
+  }));
+}
 
 let dynamicPricingRules: AgentDynamicPricingRule = {
   enabled: true,
@@ -124,38 +106,7 @@ let dynamicPricingRules: AgentDynamicPricingRule = {
   updatedAt: new Date().toISOString(),
 };
 
-const agentRequestLogs: AgentRequestLog[] = [
-  {
-    id: 'alog-seed-1',
-    timestamp: new Date(Date.now() - 1000 * 60 * 25).toISOString(),
-    agentId: 'agk-openai-operator',
-    agentName: 'OpenAI Operator / ChatGPT Shopping',
-    userAgent: 'GPTBot/1.2 (+https://openai.com/gptbot; Autonomous-Commerce-Agent)',
-    endpoint: '/api/v2/agent/products',
-    method: 'GET',
-    intent: 'vestido_festa_vermelho',
-    maxPrice: 150,
-    matchedCount: 0,
-    statusCode: 200,
-    latencyMs: 38,
-    convertedToCart: false,
-  },
-  {
-    id: 'alog-seed-2',
-    timestamp: new Date(Date.now() - 1000 * 60 * 12).toISOString(),
-    agentId: 'agk-perplexity-buy',
-    agentName: 'Perplexity Buy-With-Pro Agent',
-    userAgent: 'PerplexityBot/1.0 (+https://perplexity.ai/perplexitybot)',
-    endpoint: '/api/v2/agent/products',
-    method: 'GET',
-    intent: 'bebe_algodao_organico_hipoalergenico',
-    maxPrice: 120,
-    matchedCount: 0,
-    statusCode: 200,
-    latencyMs: 41,
-    convertedToCart: false,
-  },
-];
+const agentRequestLogs: AgentRequestLog[] = [];
 
 function recordAgentLog(entry: Omit<AgentRequestLog, 'id' | 'timestamp'>) {
   const newLog: AgentRequestLog = {
@@ -173,14 +124,17 @@ function resolveAgentIdentity(req: Request): { agentId: string; agentName: strin
   const rawKey =
     (req.headers['x-agent-api-key'] as string) ||
     (req.headers['x-api-key'] as string) ||
-    (req.query.agent_key as string) ||
     '';
 
   if (rawKey) {
     const hashed = hashKey(rawKey);
-    const matched = agentApiKeys.find(
-      (k) => k.isActive && (k.apiKeyHash === hashed || rawKey.startsWith(k.keyPrefix))
-    );
+    const matched = agentApiKeys.find((k) => {
+      if (!k.isActive) return false;
+      const hashBuffer = Buffer.from(k.apiKeyHash, 'hex');
+      const candidateBuffer = Buffer.from(hashed, 'hex');
+      return hashBuffer.length === candidateBuffer.length &&
+        crypto.timingSafeEqual(hashBuffer, candidateBuffer);
+    });
     if (matched) {
       matched.requestsCount += 1;
       matched.lastUsedAt = new Date().toISOString();
@@ -581,10 +535,11 @@ router.get('/inventory/:sku', async (req: Request, res: Response, next: NextFunc
     const rawSku = String(req.params.sku || '').trim();
     const agentIdentity = resolveAgentIdentity(req);
 
-    // Busca primeiro por SKU de variação exato ou case-insensitive
+    // Busca primeiro por SKU de variação exato ou case-insensitive (somente produtos ativos)
     const variation = await prisma.productVariation.findFirst({
       where: {
         deletedAt: null,
+        product: { deletedAt: null },
         OR: [
           { sku: { equals: rawSku, mode: 'insensitive' } },
           { barcodeEan13: { equals: rawSku } },
@@ -783,14 +738,34 @@ router.post('/cart/create', async (req: Request, res: Response, next: NextFuncti
       commitOrder = false,
     } = req.body || {};
 
-    if (!Array.isArray(items) || items.length === 0) {
+    if (commitOrder && !agentIdentity.keyRecord) {
+      return res.status(401).json({
+        success: false,
+        error: 'M2MKeyRequired',
+        message: 'commitOrder=true exige uma chave M2M válida.',
+      });
+    }
+
+    if (!Array.isArray(items) || items.length === 0 || items.length > 50) {
       return res.status(400).json({
         schemaVersion: 'sagas.agentic-commerce.v2',
         success: false,
         error: 'InvalidCartItemsError',
         message:
-          'O array "items" é obrigatório e deve conter ao menos 1 item com { sku (ou variationId/productId), quantity }.',
+          'O array "items" é obrigatório e deve conter entre 1 e 50 itens com { sku (ou variationId/productId), quantity }.',
       });
+    }
+
+    for (const rawItem of items) {
+      const rawQty = rawItem?.quantity ?? 1;
+      if (!Number.isInteger(rawQty) || rawQty < 1 || rawQty > 50) {
+        return res.status(400).json({
+          schemaVersion: 'sagas.agentic-commerce.v2',
+          success: false,
+          error: 'InvalidCartItemsError',
+          message: 'Cada item deve informar quantity inteiro entre 1 e 50.',
+        });
+      }
     }
 
     const resolvedLineItems: Array<{
@@ -810,13 +785,14 @@ router.post('/cart/create', async (req: Request, res: Response, next: NextFuncti
     }> = [];
 
     for (const rawItem of items) {
-      const qty = Math.max(1, Number(rawItem.quantity || 1));
+      const qty = Number(rawItem?.quantity ?? 1);
       const itemKey = String(rawItem.sku || rawItem.variationId || rawItem.productId || '').trim();
 
       const variation = itemKey
         ? await prisma.productVariation.findFirst({
             where: {
               deletedAt: null,
+              product: { deletedAt: null },
               OR: [
                 { sku: { equals: itemKey, mode: 'insensitive' } },
                 { id: itemKey },
@@ -912,70 +888,203 @@ router.post('/cart/create', async (req: Request, res: Response, next: NextFuncti
     let persistedOrderNumber: string | null = null;
     let persistedOrderId: string | null = null;
 
+    // Se commitOrder=true, valida políticas de checkout autônomo (permissão, teto de valor e piso de margem)
+    if (commitOrder && agentIdentity.keyRecord) {
+      if (!agentIdentity.keyRecord.allowAutonomousCheckout) {
+        return res.status(403).json({
+          schemaVersion: 'sagas.agentic-commerce.v2',
+          success: false,
+          error: 'AutonomousCheckoutDisabled',
+          message: 'Esta chave M2M não tem permissão para checkout autônomo (commitOrder=true).',
+        });
+      }
+
+      const maxAllowedValue = Math.min(
+        agentIdentity.keyRecord.maxOrderValueBrl,
+        dynamicPricingRules.maxAutoApproveBrl
+      );
+      if (finalTotalBrl > maxAllowedValue) {
+        return res.status(403).json({
+          schemaVersion: 'sagas.agentic-commerce.v2',
+          success: false,
+          error: 'OrderValueLimitExceeded',
+          message: `Valor do pedido (R$ ${finalTotalBrl.toFixed(2)}) excede o limite de auto-aprovação M2M (R$ ${maxAllowedValue.toFixed(2)}).`,
+        });
+      }
+
+      const totalCmv = resolvedLineItems.reduce(
+        (acc, li) => acc + li.unitCostCmv * li.quantity,
+        0
+      );
+      const merchandisePayable = Math.max(0, afterBulkSubtotal - pixDiscountBrl);
+      const realMarginPct =
+        merchandisePayable > 0
+          ? ((merchandisePayable - totalCmv) / merchandisePayable) * 100
+          : 0;
+      if (realMarginPct < dynamicPricingRules.minFloorMarginPct) {
+        return res.status(422).json({
+          schemaVersion: 'sagas.agentic-commerce.v2',
+          success: false,
+          error: 'MarginFloorViolation',
+          message: `Margem líquida resultante (${realMarginPct.toFixed(1)}%) está abaixo do piso de segurança P2 (${dynamicPricingRules.minFloorMarginPct}%).`,
+        });
+      }
+    }
+
     // Se commitOrder=true e todas as variações existem no banco, cria o pedido real no Neon
     const canPersistOrder =
       Boolean(commitOrder) &&
+      Boolean(agentIdentity.keyRecord) &&
       resolvedLineItems.length > 0 &&
       resolvedLineItems.every((i) => i.variationId && i.stockValidated);
 
     if (canPersistOrder) {
       const tenant = await prisma.tenant.findFirst();
       if (tenant) {
+        const warehouse =
+          (await prisma.warehouse.findFirst({ where: { code: 'CD-SP-01' } })) ||
+          (await prisma.warehouse.findFirst());
+        if (!warehouse) throw new Error('Warehouse unavailable');
+
         const customerEmail = customer?.email || `agent.${agentId}@m2m.sagas.moda`;
         const customerName = customer?.name || `Compra Assistida IA (${agentIdentity.agentName})`;
         const customerPhone = customer?.phone || '11999990000';
+        const customerPiiRaw = customer?.cpf || customerEmail;
         const cpfHash = crypto
           .createHash('sha256')
-          .update(customer?.cpf || customerEmail)
+          .update(customerPiiRaw)
           .digest('hex');
 
-        const dbCustomer = await prisma.customer.upsert({
-          where: { cpfHash },
-          update: {
-            fullName: customerName,
-            email: customerEmail,
-            phone: customerPhone,
-          },
-          create: {
-            tenantId: tenant.id,
-            fullName: customerName,
-            cpfHash,
-            cpfEnc: 'M2M_AGENT_ENCRYPTED_CPF',
-            email: customerEmail,
-            phone: customerPhone,
-            AcquisitionChannel: 'APP_SAGAS',
-          },
-        });
+        const orderNumber = `AG-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-        const orderNumber = `AG-${Date.now().toString().slice(-6)}`;
-        const createdOrder = await prisma.order.create({
-          data: {
-            tenantId: tenant.id,
-            orderNumber,
-            externalOrderId: cartSessionId,
-            channel: 'APP_SAGAS',
-            status: 'PENDING_PAYMENT',
-            customerId: dbCustomer.id,
-            grossTotal: listSubtotal + shippingFeeBrl,
-            discountTotal: totalSavingsBrl,
-            shippingCharged: shippingFeeBrl,
-            platformFeeTotal: 0,
-            netRevenue: finalTotalBrl,
-            paymentMethod: String(paymentMethod).toUpperCase(),
-            paymentStatus: 'PENDING',
-            items: {
-              create: resolvedLineItems.map((li) => ({
-                variationId: li.variationId!,
-                quantity: li.quantity,
-                unitPrice: li.agentUnitPriceBrl,
-                unitCostCmv: li.unitCostCmv,
-              })),
-            },
-          },
-        });
+        // Agrega quantidades por variationId ordenadas lexicograficamente antes do FOR UPDATE
+        const qtyByVariation = new Map<string, number>();
+        for (const li of resolvedLineItems) {
+          qtyByVariation.set(
+            li.variationId!,
+            (qtyByVariation.get(li.variationId!) || 0) + li.quantity
+          );
+        }
+        const sortedVariations = Array.from(qtyByVariation.entries()).sort(([a], [b]) =>
+          a.localeCompare(b)
+        );
 
-        persistedOrderId = createdOrder.id;
-        persistedOrderNumber = createdOrder.orderNumber;
+        try {
+          const createdOrder = await prisma.$transaction(async (tx) => {
+            const lockedStocks: Array<{ stockId: string; quantity: number; stockPhysical: number }> = [];
+
+            for (const [variationId, totalVarQty] of sortedVariations) {
+              const rows: Array<{
+                id: string;
+                stockPhysical: number;
+                stockReservedOrder: number;
+                stockReservedPromo: number;
+              }> = await tx.$queryRaw`
+                SELECT id, "stockPhysical", "stockReservedOrder", "stockReservedPromo"
+                FROM "WarehouseStock"
+                WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
+                FOR UPDATE
+              `;
+
+              const stock = rows[0];
+              const available = stock
+                ? Number(stock.stockPhysical) -
+                  Number(stock.stockReservedOrder) -
+                  Number(stock.stockReservedPromo)
+                : 0;
+
+              if (!stock || available < totalVarQty) {
+                const stockErr: any = new Error('Estoque insuficiente.');
+                stockErr.code = 'INSUFFICIENT_STOCK';
+                throw stockErr;
+              }
+
+              lockedStocks.push({
+                stockId: stock.id,
+                quantity: totalVarQty,
+                stockPhysical: Number(stock.stockPhysical),
+              });
+            }
+
+            const dbCustomer = await tx.customer.upsert({
+              where: { cpfHash },
+              update: {
+                fullName: customerName,
+                email: customerEmail,
+                phone: customerPhone,
+              },
+              create: {
+                tenantId: tenant.id,
+                fullName: customerName,
+                cpfHash,
+                cpfEnc: encryptPii(customerPiiRaw),
+                email: customerEmail,
+                phone: customerPhone,
+                AcquisitionChannel: 'APP_SAGAS',
+              },
+            });
+
+            for (const itemLock of lockedStocks) {
+              await tx.warehouseStock.update({
+                where: { id: itemLock.stockId },
+                data: { stockReservedOrder: { increment: itemLock.quantity } },
+              });
+            }
+
+            const created = await tx.order.create({
+              data: {
+                tenantId: tenant.id,
+                orderNumber,
+                externalOrderId: cartSessionId,
+                channel: 'APP_SAGAS',
+                status: 'PENDING_PAYMENT',
+                customerId: dbCustomer.id,
+                grossTotal: listSubtotal + shippingFeeBrl,
+                discountTotal: totalSavingsBrl,
+                shippingCharged: shippingFeeBrl,
+                platformFeeTotal: 0,
+                netRevenue: finalTotalBrl,
+                paymentMethod: String(paymentMethod).toUpperCase(),
+                paymentStatus: 'PENDING',
+                items: {
+                  create: resolvedLineItems.map((li) => ({
+                    variationId: li.variationId!,
+                    quantity: li.quantity,
+                    unitPrice: li.agentUnitPriceBrl,
+                    unitCostCmv: li.unitCostCmv,
+                  })),
+                },
+              },
+            });
+
+            for (const itemLock of lockedStocks) {
+              await tx.stockMovement.create({
+                data: {
+                  warehouseStockId: itemLock.stockId,
+                  type: StockMovementType.RESERVE_LOCK,
+                  quantity: itemLock.quantity,
+                  balanceAfter: itemLock.stockPhysical,
+                  referenceDocument: created.id,
+                  notes: `Reserva M2M via Agente IA (${agentIdentity.agentName}, Pedido: ${created.orderNumber})`,
+                },
+              });
+            }
+
+            return created;
+          });
+
+          persistedOrderId = createdOrder.id;
+          persistedOrderNumber = createdOrder.orderNumber;
+        } catch (txErr: any) {
+          if (txErr?.code === 'INSUFFICIENT_STOCK') {
+            return res.status(409).json({
+              success: false,
+              error: 'InsufficientStockError',
+              message: 'Estoque insuficiente.',
+            });
+          }
+          throw txErr;
+        }
       }
     }
 
@@ -1013,7 +1122,7 @@ router.post('/cart/create', async (req: Request, res: Response, next: NextFuncti
         agentId: agentIdentity.agentId,
         agentName: agentIdentity.agentName,
       },
-      lineItems: resolvedLineItems,
+      lineItems: resolvedLineItems.map(({ unitCostCmv, ...publicItem }) => publicItem),
       pricingBreakdown: {
         currency: 'BRL',
         listSubtotalBrl: listSubtotal,
@@ -1244,9 +1353,9 @@ router.get('/config', (_req: Request, res: Response) => {
           ? Math.round(
               agentRequestLogs.reduce((acc, l) => acc + l.latencyMs, 0) / totalRequests
             )
-          : 35,
+          : 0,
     },
-    apiKeys: agentApiKeys,
+    apiKeys: agentApiKeys.map(sanitizeAgentKey),
     pricingRules: dynamicPricingRules,
     recentLogs: agentRequestLogs.slice(0, 50),
   });
@@ -1284,10 +1393,14 @@ router.post('/keys', (req: Request, res: Response) => {
     agentProvider: String(agentProvider).trim(),
     keyPrefix: 'sg_agent_live_',
     apiKeyHash: hashKey(rawSecretKey),
-    plainPreview: `${rawSecretKey.slice(0, 18)}...${rawSecretKey.slice(-4)}`,
-    rateLimitPerMinute: Number(rateLimitPerMinute) || 100,
+    plainPreview: maskKeyPreview(rawSecretKey),
+    rateLimitPerMinute: Number.isFinite(Number(rateLimitPerMinute)) && Number(rateLimitPerMinute) > 0
+      ? Math.trunc(Number(rateLimitPerMinute))
+      : 100,
     allowAutonomousCheckout: Boolean(allowAutonomousCheckout),
-    maxOrderValueBrl: Number(maxOrderValueBrl) || 1500,
+    maxOrderValueBrl: Number.isFinite(Number(maxOrderValueBrl)) && Number(maxOrderValueBrl) > 0
+      ? Number(maxOrderValueBrl)
+      : 1500,
     isActive: true,
     requestsCount: 0,
     ordersCreatedCount: 0,
@@ -1300,7 +1413,7 @@ router.post('/keys', (req: Request, res: Response) => {
   return res.status(201).json({
     success: true,
     secretKeyOnce: rawSecretKey,
-    keyRecord: newKey,
+    keyRecord: sanitizeAgentKey(newKey),
   });
 });
 
@@ -1310,7 +1423,7 @@ router.patch('/keys/:id/toggle', (req: Request, res: Response) => {
     return res.status(404).json({ success: false, message: 'Chave não encontrada.' });
   }
   key.isActive = !key.isActive;
-  return res.status(200).json({ success: true, keyRecord: key });
+  return res.status(200).json({ success: true, keyRecord: sanitizeAgentKey(key) });
 });
 
 router.delete('/keys/:id', (req: Request, res: Response) => {
@@ -1324,6 +1437,25 @@ router.delete('/keys/:id', (req: Request, res: Response) => {
 
 router.put('/pricing-rules', (req: Request, res: Response) => {
   const body = req.body || {};
+  const numericFields = [
+    'm2mBaseDiscountPct',
+    'pixInstantBonusPct',
+    'bulkThresholdQty',
+    'bulkExtraDiscountPct',
+    'minFloorMarginPct',
+    'maxAutoApproveBrl',
+  ] as const;
+
+  for (const field of numericFields) {
+    if (body[field] !== undefined && !Number.isFinite(Number(body[field]))) {
+      return res.status(400).json({
+        success: false,
+        error: 'ValidationError',
+        message: `Campo numérico inválido em pricing-rules: ${field}.`,
+      });
+    }
+  }
+
   dynamicPricingRules = {
     ...dynamicPricingRules,
     enabled: body.enabled !== undefined ? Boolean(body.enabled) : dynamicPricingRules.enabled,
@@ -1337,7 +1469,7 @@ router.put('/pricing-rules', (req: Request, res: Response) => {
         : dynamicPricingRules.pixInstantBonusPct,
     bulkThresholdQty:
       body.bulkThresholdQty !== undefined
-        ? Math.max(2, Number(body.bulkThresholdQty))
+        ? Math.max(2, Math.trunc(Number(body.bulkThresholdQty)))
         : dynamicPricingRules.bulkThresholdQty,
     bulkExtraDiscountPct:
       body.bulkExtraDiscountPct !== undefined
@@ -1561,3 +1693,4 @@ router.get('/docs', (_req: Request, res: Response) => {
 });
 
 export default router;
+

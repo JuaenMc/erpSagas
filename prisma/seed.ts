@@ -1,4 +1,5 @@
 import { PrismaClient, RoleType, MarketplaceChannel, ProductType } from '@prisma/client';
+import bcrypt from 'bcryptjs';
 
 const prisma = new PrismaClient();
 
@@ -36,6 +37,11 @@ async function main() {
   console.log(`✅ Empresa fiscal criada: ${company.tradeName}`);
 
   // 3. Usuário Administrador Inicial
+  const adminPassword = process.env.ADMIN_PASSWORD;
+  if (!adminPassword || adminPassword.length < 12) {
+    throw new Error('ADMIN_PASSWORD must contain at least 12 characters.');
+  }
+  const adminPasswordHash = await bcrypt.hash(adminPassword, 12);
   const adminUser = await prisma.user.upsert({
     where: { email: 'admin@sagas.moda' },
     update: {},
@@ -45,7 +51,7 @@ async function main() {
       email: 'admin@sagas.moda',
       fullName: 'Administrador Sagas',
       role: RoleType.ADMIN,
-      passwordHash: '$argon2id$v=19$m=65536,t=3,p=4$init_admin_hash_placeholder',
+      passwordHash: adminPasswordHash,
       permissionsJson: { all: true },
     },
   });

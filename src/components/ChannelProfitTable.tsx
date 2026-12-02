@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -14,7 +14,12 @@ import {
   DEFAULT_CHANNEL_FEE_CONFIGS,
   ChannelProfitBreakdown,
 } from '../logic/profit-calculator';
-import { profitCalculatorService } from '../services/ProfitCalculatorService';
+import {
+  ProfitCalculatorService,
+  profitCalculatorService,
+} from '../services/ProfitCalculatorService';
+
+const EMPTY_VARIATIONS: ProductVariation[] = [];
 
 interface ChannelProfitTableProps {
   productId?: string;
@@ -27,53 +32,76 @@ interface ChannelProfitTableProps {
 }
 
 export const ChannelProfitTable: React.FC<ChannelProfitTableProps> = ({
-  productId = 'prod-1-vestido-floral',
+  productId = '',
   cmv: initialCmv,
   basePrice: initialBasePrice,
-  variations = [],
+  variations,
   onApplyChannelPrices,
   feeConfigs: externalConfigs,
   onUpdateFeeConfigs,
 }) => {
+  const safeVariations = useMemo(
+    () => (Array.isArray(variations) ? variations : EMPTY_VARIATIONS),
+    [variations]
+  );
   const [selectedSku, setSelectedSku] = useState<string>(
-    variations[0]?.sku || 'PADRAO'
+    safeVariations[0]?.sku || 'PADRAO'
   );
 
+  useEffect(() => {
+    if (safeVariations.length === 0) {
+      if (selectedSku !== 'PADRAO') setSelectedSku('PADRAO');
+      return;
+    }
+    if (!safeVariations.some((v) => v.sku === selectedSku)) {
+      setSelectedSku(safeVariations[0]?.sku || 'PADRAO');
+    }
+  }, [safeVariations, selectedSku]);
+
   const activeVariation = useMemo(
-    () => variations.find((v) => v.sku === selectedSku),
-    [variations, selectedSku]
+    () => safeVariations.find((v) => v.sku === selectedSku),
+    [safeVariations, selectedSku]
   );
 
   const [localCmv, setLocalCmv] = useState<number>(
-    activeVariation?.costPrice ?? initialCmv
+    Number(activeVariation?.costPrice ?? initialCmv ?? 0)
   );
   const [localBasePrice, setLocalBasePrice] = useState<number>(
-    activeVariation?.price ?? initialBasePrice
+    Number(activeVariation?.price ?? initialBasePrice ?? 0)
   );
   const [debouncedCmv, setDebouncedCmv] = useState<number>(localCmv);
   const [debouncedBasePrice, setDebouncedBasePrice] = useState<number>(localBasePrice);
   const [globalTargetMargin, setGlobalTargetMargin] = useState<number>(30);
 
   const [configs, setConfigs] = useState<ChannelFeeConfigModel[]>(
-    externalConfigs || DEFAULT_CHANNEL_FEE_CONFIGS
+    Array.isArray(externalConfigs) && externalConfigs.length > 0
+      ? externalConfigs
+      : DEFAULT_CHANNEL_FEE_CONFIGS
   );
 
   // Preços praticados por canal
+  const safeInitialBasePrice = Number(initialBasePrice ?? 0);
   const [channelPrices, setChannelPrices] = useState<Record<MarketplaceChannel, number>>({
-    APP_SAGAS: initialBasePrice,
-    SHOPEE: initialBasePrice,
-    MERCADO_LIVRE: initialBasePrice,
-    TIKTOK_SHOP: initialBasePrice,
+    APP_SAGAS: safeInitialBasePrice,
+    SHOPEE: safeInitialBasePrice,
+    MERCADO_LIVRE: safeInitialBasePrice,
+    TIKTOK_SHOP: safeInitialBasePrice,
   });
 
   const [expandedChannels, setExpandedChannels] = useState<Record<string, boolean>>({});
   const [appliedChannelFeedback, setAppliedChannelFeedback] = useState<string | null>(null);
   const [showFeeEditor, setShowFeeEditor] = useState(false);
 
-  // Atualiza quando o usuário troca a variação (SKU) selecionada ou altera dados gerais
+  // Sincroniza localCmv, localBasePrice e channelPrices apenas quando muda o produto ou a variação (SKU)
+  const lastSyncKeyRef = useRef<string>(`${productId}::${selectedSku}`);
   useEffect(() => {
-    const nextCmv = activeVariation?.costPrice ?? initialCmv;
-    const nextPrice = activeVariation?.price ?? initialBasePrice;
+    const syncKey = `${productId}::${selectedSku}`;
+    if (lastSyncKeyRef.current === syncKey) {
+      return;
+    }
+    lastSyncKeyRef.current = syncKey;
+    const nextCmv = Number(activeVariation?.costPrice ?? initialCmv ?? 0);
+    const nextPrice = Number(activeVariation?.price ?? initialBasePrice ?? 0);
     setLocalCmv(nextCmv);
     setLocalBasePrice(nextPrice);
     setChannelPrices({
@@ -82,7 +110,7 @@ export const ChannelProfitTable: React.FC<ChannelProfitTableProps> = ({
       MERCADO_LIVRE: nextPrice,
       TIKTOK_SHOP: nextPrice,
     });
-  }, [selectedSku, activeVariation, initialCmv, initialBasePrice]);
+  }, [productId, selectedSku, activeVariation, initialCmv, initialBasePrice]);
 
   // Recálculo silencioso em tempo real (300ms)
   useEffect(() => {
@@ -93,19 +121,24 @@ export const ChannelProfitTable: React.FC<ChannelProfitTableProps> = ({
     return () => clearTimeout(timer);
   }, [localCmv, localBasePrice]);
 
-  // Simulações por canal via ProfitCalculatorService
-  const simulations: ChannelProfitBreakdown[] = useMemo(() => {
+  // Mantém singleton sincronizado fora da fase de render/useMemo
+  useEffect(() => {
     profitCalculatorService.syncFeeConfigs(configs);
+  }, [configs]);
+
+  // Simulações puras por canal com instância isolada de ProfitCalculatorService
+  const simulations: ChannelProfitBreakdown[] = useMemo(() => {
+    const localCalculator = new ProfitCalculatorService([], configs);
     return configs.map((cfg) => {
       const currentChannelPrice = channelPrices[cfg.channel] ?? debouncedBasePrice;
-      const sim = profitCalculatorService.simulate(productId, cfg.channel, {
+      const sim = localCalculator.simulate(productId, cfg.channel, {
         customCostPrice: debouncedCmv,
         customSellingPrice: currentChannelPrice,
         variationIdOrSku: selectedSku,
         customTargetMarginPct: globalTargetMargin,
       });
       // Garante uso do preço sugerido calculado por suggestPriceForMargin(productId, channelId, marginPct)
-      const suggested = profitCalculatorService.suggestPriceForMargin(
+      const suggested = localCalculator.suggestPriceForMargin(
         productId,
         cfg.channel,
         globalTargetMargin,
@@ -127,7 +160,7 @@ export const ChannelProfitTable: React.FC<ChannelProfitTableProps> = ({
 
   // Contagem de canais abaixo da meta e média ponderada de margem
   const channelsBelowTargetCount = simulations.filter(
-    (s) => s.marginPct < globalTargetMargin - 0.05
+    (s) => s.sellingPrice > 0 && s.marginPct < globalTargetMargin - 0.05
   ).length;
 
   const weightedAverageMargin = useMemo(() => {
@@ -208,7 +241,7 @@ export const ChannelProfitTable: React.FC<ChannelProfitTableProps> = ({
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
           {/* Seletor de Variação (SKU) */}
           <div className="flex flex-wrap items-center gap-3">
-            {variations.length > 0 && (
+            {safeVariations.length > 0 && (
               <div>
                 <label className="block text-[11px] font-semibold text-stone-500 mb-1">
                   Variação (SKU)
@@ -218,7 +251,7 @@ export const ChannelProfitTable: React.FC<ChannelProfitTableProps> = ({
                   onChange={(e) => setSelectedSku(e.target.value)}
                   className="px-3 py-1.5 rounded-lg border border-stone-300 bg-stone-50 text-xs font-bold text-stone-900 focus:outline-rose-500"
                 >
-                  {variations.map((v) => (
+                  {safeVariations.map((v) => (
                     <option key={v.sku} value={v.sku}>
                       {v.sku} — {v.color} · Tam {v.size}
                     </option>

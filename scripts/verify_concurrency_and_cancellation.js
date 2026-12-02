@@ -6,7 +6,8 @@ async function runConcurrencyAndCancellation() {
   console.log('   TESTES CRÍTICOS: CONCORRÊNCIA (C1) & CANCELAMENTO (C3/C4)');
   console.log('================================================================\n');
 
-  const API_KEY = 'sagas_erp_sec_9f8a3c2b1e4d7f6a5b8c9d0e1f2a3b4c';
+  const API_KEY = process.env.ERP_INTERNAL_API_KEY;
+  if (!API_KEY) throw new Error('ERP_INTERNAL_API_KEY is required');
   const ERP_URL = 'http://localhost:3001';
 
   // Buscar uma variação ou criar uma dedicada com stockPhysical = 1

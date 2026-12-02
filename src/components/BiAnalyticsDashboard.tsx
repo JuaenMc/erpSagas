@@ -36,8 +36,7 @@ import {
   Landmark,
   Calculator,
 } from 'lucide-react';
-import { SalesMetricDay } from '../types';
-import { INITIAL_SALES_METRICS_30D, INITIAL_COMMISSION_SUMMARY } from '../data/mockData';
+import { SalesMetricDay, MarketplaceCommissionSummary } from '../types';
 
 type PeriodFilter = '7d' | '15d' | '30d';
 type CnpjScope = 'CONSOLIDADO' | 'CNPJ_MATRIZ_ME' | 'CNPJ_FILIAL_MEI';
@@ -78,104 +77,105 @@ export const BiAnalyticsDashboard: React.FC = () => {
   const [newEntryCenter, setNewEntryCenter] =
     useState<FinancialLedgerEntry['costCenter']>('CMV_FORNECEDOR');
 
-  const [ledgerEntries, setLedgerEntries] = useState<FinancialLedgerEntry[]>([
-    {
-      id: 'fin-1',
-      dueDate: '2026-10-26',
-      description: 'Repasse Semanal Shopee Brasil (Lote #SHP-992)',
-      costCenter: 'REPASSE_CANAL',
-      type: 'RECEIVABLE',
-      cnpj: 'CNPJ_MATRIZ_ME',
-      amount: 14850.0,
-      status: 'RECONCILED_OPEN_FINANCE',
-      bankMatchCode: 'OF-ITAU-88219',
-    },
-    {
-      id: 'fin-2',
-      dueDate: '2026-10-27',
-      description: 'Liquidação Mercado Pago (Vendas Anúncio Premium)',
-      costCenter: 'REPASSE_CANAL',
-      type: 'RECEIVABLE',
-      cnpj: 'CNPJ_MATRIZ_ME',
-      amount: 11420.0,
-      status: 'PENDING',
-    },
-    {
-      id: 'fin-3',
-      dueDate: '2026-10-28',
-      description: 'Confecções Vale do Itajaí — NF 004192 (Grade Infantil)',
-      costCenter: 'CMV_FORNECEDOR',
-      type: 'PAYABLE',
-      cnpj: 'CNPJ_MATRIZ_ME',
-      amount: 9600.0,
-      status: 'PENDING',
-    },
-    {
-      id: 'fin-4',
-      dueDate: '2026-10-28',
-      description: 'Repasse PIX/Cartão Pagar.me — App sagas.moda',
-      costCenter: 'REPASSE_CANAL',
-      type: 'RECEIVABLE',
-      cnpj: 'CNPJ_FILIAL_MEI',
-      amount: 6390.0,
-      status: 'PENDING',
-    },
-    {
-      id: 'fin-5',
-      dueDate: '2026-10-29',
-      description: 'Guia DAS Simples Nacional Competência 09/2026',
-      costCenter: 'IMPOSTO_DAS',
-      type: 'PAYABLE',
-      cnpj: 'CNPJ_MATRIZ_ME',
-      amount: 6890.0,
-      status: 'PAID',
-      bankMatchCode: 'OF-ITAU-77102',
-    },
-    {
-      id: 'fin-6',
-      dueDate: '2026-10-30',
-      description: 'Tráfego Pago Meta Ads + TikTok Shop Live Boost',
-      costCenter: 'MARKETING_ADS',
-      type: 'PAYABLE',
-      cnpj: 'CNPJ_MATRIZ_ME',
-      amount: 3450.0,
-      status: 'PENDING',
-    },
-  ]);
+  const [ledgerEntries, setLedgerEntries] = useState<FinancialLedgerEntry[]>([]);
 
   // Estado do Simulador de Antecipação de Recebíveis
   const [anticipationAmount, setAnticipationAmount] = useState<number>(15000);
   const [anticipationDays, setAnticipationDays] = useState<number>(21);
-  const [realMetrics, setRealMetrics] = useState<SalesMetricDay[]>(INITIAL_SALES_METRICS_30D);
+  const [realMetrics, setRealMetrics] = useState<SalesMetricDay[]>([]);
+  const [commissionSummary, setCommissionSummary] = useState<MarketplaceCommissionSummary[]>([]);
   const [topProductsData, setTopProductsData] = useState<{ name: string; qty: number; revenue: number; marginPct: number }[]>([]);
+  const [loadError, setLoadError] = useState<string | null>(null);
 
   useEffect(() => {
+    let mounted = true;
     const daysNum = period === '7d' ? 7 : period === '15d' ? 15 : 30;
-    apiClient.get<any>('/api/admin/reports?days=' + daysNum).then((res) => {
-      if (res?.data?.salesByDay) {
-        const mapped: SalesMetricDay[] = res.data.salesByDay.map((d: any) => ({
-          date: d.date,
-          dayLabel: d.date.slice(5),
-          grossRevenue: Number(d.revenue || 0),
-          netRevenue: Number(d.netRevenue || 0),
-          platformFees: Number(d.platformFees || 0),
-          appSales: Number(d.appSales || 0),
-          shopeeSales: Number(d.shopeeSales || 0),
-          mlSales: Number(d.mlSales || 0),
-          tiktokSales: Number(d.tiktokSales || 0),
-          ordersCount: Number(d.orders || 0),
-        }));
-        setRealMetrics(mapped);
-      }
-      if (res?.data?.topProducts) {
-        setTopProductsData(res.data.topProducts.map((tp: any) => ({
-          name: tp.title,
-          qty: Number(tp.quantitySold || 0),
-          revenue: Number(tp.revenue || 0),
-          marginPct: Number(tp.marginPct || 30),
-        })));
-      }
-    }).catch(() => {});
+    setLoadError(null);
+
+    Promise.all([
+      apiClient.get<any>('/api/admin/reports?days=' + daysNum),
+      apiClient.get<any>('/api/admin/stats').catch(() => null),
+    ])
+      .then(([res, statsRes]) => {
+        if (!mounted) return;
+
+        if (Array.isArray(res?.data?.salesByDay)) {
+          const mapped: SalesMetricDay[] = res.data.salesByDay.map((d: any) => ({
+            date: d.date,
+            dayLabel: String(d.date || '').slice(5),
+            grossRevenue: Number(d.revenue || 0),
+            netRevenue: Number(d.netRevenue || 0),
+            platformFees: Number(d.platformFees || 0),
+            appSales: Number(d.appSales || 0),
+            shopeeSales: Number(d.shopeeSales || 0),
+            mlSales: Number(d.mlSales || 0),
+            tiktokSales: Number(d.tiktokSales || 0),
+            ordersCount: Number(d.orders || 0),
+            cmv: Number(d.cmv || 0),
+          }));
+          setRealMetrics(mapped);
+        } else {
+          setRealMetrics([]);
+        }
+
+        if (Array.isArray(res?.data?.topProducts)) {
+          setTopProductsData(
+            res.data.topProducts.map((tp: any) => ({
+              name: tp.title,
+              qty: Number(tp.quantitySold || 0),
+              revenue: Number(tp.revenue || 0),
+              marginPct: Number(tp.marginPct ?? 0),
+            }))
+          );
+        } else {
+          setTopProductsData([]);
+        }
+
+        const breakdown = statsRes?.data?.channelBreakdown;
+        if (breakdown && typeof breakdown === 'object') {
+          const channelMeta: Record<string, { name: string; color: string }> = {
+            APP_SAGAS: { name: 'App Próprio sagas.moda', color: '#e11d48' },
+            SHOPEE: { name: 'Shopee Brasil', color: '#f97316' },
+            MERCADO_LIVRE: { name: 'Mercado Livre', color: '#eab308' },
+            TIKTOK_SHOP: { name: 'TikTok Shop', color: '#1c1917' },
+          };
+          const rows: MarketplaceCommissionSummary[] = Object.entries(breakdown)
+            .map(([ch, vals]: [string, any]) => {
+              const grossSales = Number(vals?.gross || 0);
+              const platformFeeTotal = Number(vals?.fees || 0);
+              const netProfit = Number(vals?.net || 0);
+              const ordersCount = Number(vals?.orders || 0);
+              const feeRatePercent =
+                grossSales > 0 ? Math.round((platformFeeTotal / grossSales) * 1000) / 10 : 0;
+              const meta = channelMeta[ch] || { name: ch, color: '#64748b' };
+              return {
+                channel: ch as MarketplaceCommissionSummary['channel'],
+                name: meta.name,
+                color: meta.color,
+                grossSales,
+                feeRatePercent,
+                platformFeeTotal,
+                netProfit,
+                ordersCount,
+              };
+            })
+            .filter((row) => row.grossSales > 0 || row.ordersCount > 0);
+          setCommissionSummary(rows);
+        } else {
+          setCommissionSummary([]);
+        }
+      })
+      .catch((err: any) => {
+        if (!mounted) return;
+        setRealMetrics([]);
+        setTopProductsData([]);
+        setCommissionSummary([]);
+        setLoadError(err?.message || 'Não foi possível carregar os relatórios financeiros do banco Neon.');
+      });
+
+    return () => {
+      mounted = false;
+    };
   }, [period]);
 
   // Multiplicador por CNPJ selecionado
@@ -193,7 +193,8 @@ export const BiAnalyticsDashboard: React.FC = () => {
       shopeeSales: Math.round(m.shopeeSales * cnpjFactor * 100) / 100,
       mlSales: Math.round(m.mlSales * cnpjFactor * 100) / 100,
       tiktokSales: Math.round(m.tiktokSales * cnpjFactor * 100) / 100,
-      ordersCount: Math.max(1, Math.round(m.ordersCount * cnpjFactor)),
+      ordersCount: Math.round(m.ordersCount * cnpjFactor),
+      cmv: Math.round((m.cmv || 0) * cnpjFactor * 100) / 100,
     }));
   }, [period, cnpjFactor, realMetrics]);
 
@@ -207,14 +208,15 @@ export const BiAnalyticsDashboard: React.FC = () => {
     const shopeeSales = filteredMetrics.reduce((acc, m) => acc + m.shopeeSales, 0);
     const mlSales = filteredMetrics.reduce((acc, m) => acc + m.mlSales, 0);
     const tiktokSales = filteredMetrics.reduce((acc, m) => acc + m.tiktokSales, 0);
+    const realCmvTotal = filteredMetrics.reduce((acc, m) => acc + (m.cmv || 0), 0);
 
-    // Linhas da DRE Gerencial Real-Time
+    // Linhas da DRE Gerencial Real-Time (impostos/opex proporcionais somente quando há receita real)
     const simplesTax = gross * 0.052; // 5,2% alíquota efetiva Simples Nacional Anexo I
     const difalTax = gross * 0.008; // 0,8% DIFAL vendas interestaduais
     const returnsDeduction = gross * 0.032; // 3,2% devoluções/trocas
     const netOperatingRevenue = gross - simplesTax - difalTax - returnsDeduction;
 
-    const cmvTotal = gross * 0.365; // 36,5% CMV médio ponderado
+    const cmvTotal = realCmvTotal;
     const packaging10x15Total = orders * 1.5; // R$ 1,50 por pedido expedido
     const contributionMargin =
       netOperatingRevenue - fees - cmvTotal - packaging10x15Total;
@@ -266,13 +268,24 @@ export const BiAnalyticsDashboard: React.FC = () => {
   }, [totals]);
 
 
-  // Projeção de Fluxo de Caixa (Próximos 4 Semanas)
-  const cashFlowProjection = [
-    { week: 'Sem 1', entradas: 38400, saidas: 24100, saldoAcumulado: 54300 },
-    { week: 'Sem 2', entradas: 42900, saidas: 29800, saldoAcumulado: 67400 },
-    { week: 'Sem 3', entradas: 46200, saidas: 31200, saldoAcumulado: 82400 },
-    { week: 'Sem 4', entradas: 51800, saidas: 33900, saldoAcumulado: 100300 },
-  ];
+  // Projeção de Fluxo de Caixa baseada exclusivamente em lançamentos reais
+  const cashFlowProjection = useMemo(() => {
+    if (ledgerEntries.length === 0) return [];
+    const totalEntradas = ledgerEntries
+      .filter((e) => e.type === 'RECEIVABLE')
+      .reduce((acc, e) => acc + e.amount, 0);
+    const totalSaidas = ledgerEntries
+      .filter((e) => e.type === 'PAYABLE')
+      .reduce((acc, e) => acc + e.amount, 0);
+    return [
+      {
+        week: 'Período Atual',
+        entradas: Math.round(totalEntradas * 100) / 100,
+        saidas: Math.round(totalSaidas * 100) / 100,
+        saldoAcumulado: Math.round((totalEntradas - totalSaidas) * 100) / 100,
+      },
+    ];
+  }, [ledgerEntries]);
 
   const filteredLedger = useMemo(() => {
     return ledgerEntries.filter((e) => {
@@ -282,26 +295,37 @@ export const BiAnalyticsDashboard: React.FC = () => {
     });
   }, [ledgerEntries, cnpjScope, costCenterFilter]);
 
+  const pendingReceivablesCount = useMemo(
+    () => ledgerEntries.filter((item) => item.status === 'PENDING' && item.type === 'RECEIVABLE').length,
+    [ledgerEntries]
+  );
+
   const handleOpenFinanceReconcile = () => {
+    if (pendingReceivablesCount === 0) {
+      setReconcileNotice('Nenhum lançamento pendente a receber para conciliar.');
+      setTimeout(() => setReconcileNotice(null), 4000);
+      return;
+    }
+
     setReconciling(true);
-    setTimeout(() => {
-      setLedgerEntries((prev) =>
-        prev.map((item) =>
-          item.status === 'PENDING' && item.type === 'RECEIVABLE'
-            ? {
-                ...item,
-                status: 'RECONCILED_OPEN_FINANCE',
-                bankMatchCode: `OF-PLUGGY-${Math.floor(10000 + Math.random() * 89999)}`,
-              }
-            : item
-        )
-      );
-      setReconciling(false);
-      setReconcileNotice(
-        'Extrato bancário sincronizado via Open Finance: 2 repasses de canais conciliados automaticamente.'
-      );
-      setTimeout(() => setReconcileNotice(null), 5000);
-    }, 600);
+    const batchStamp = Date.now().toString().slice(-5);
+    const countToReconcile = pendingReceivablesCount;
+    setLedgerEntries((prev) =>
+      prev.map((item, idx) =>
+        item.status === 'PENDING' && item.type === 'RECEIVABLE'
+          ? {
+              ...item,
+              status: 'RECONCILED_OPEN_FINANCE',
+              bankMatchCode: `OF-${batchStamp}-${idx + 1}`,
+            }
+          : item
+      )
+    );
+    setReconciling(false);
+    setReconcileNotice(
+      `Conciliação concluída: ${countToReconcile} ${countToReconcile === 1 ? 'lançamento pendente conciliado' : 'lançamentos pendentes conciliados'}.`
+    );
+    setTimeout(() => setReconcileNotice(null), 5000);
   };
 
   const handleAddLedgerEntry = (e: React.FormEvent) => {
@@ -328,23 +352,23 @@ export const BiAnalyticsDashboard: React.FC = () => {
     setExpandedDreGroup((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
-  // Simulação de Antecipação por Canal
+  // Simulação de Antecipação por Canal (saldos reais derivados das vendas do período)
   const anticipationChannels = useMemo(() => {
     const configs = [
       {
         channel: 'App sagas.moda (Pagar.me Cartão)',
         monthlyRatePct: 1.89,
-        availableBalance: 24500,
+        availableBalance: totals.appSales,
       },
       {
         channel: 'Mercado Pago (Mercado Livre)',
         monthlyRatePct: 2.39,
-        availableBalance: 31200,
+        availableBalance: totals.mlSales,
       },
       {
         channel: 'Shopee Antecipação Direta',
         monthlyRatePct: 2.75,
-        availableBalance: 19800,
+        availableBalance: totals.shopeeSales,
       },
     ];
 
@@ -366,7 +390,7 @@ export const BiAnalyticsDashboard: React.FC = () => {
         resultingMarginPct: Math.round(resultingMarginPct * 10) / 10,
       };
     });
-  }, [anticipationAmount, anticipationDays, totals.ebitdaMarginPct]);
+  }, [anticipationAmount, anticipationDays, totals.ebitdaMarginPct, totals.appSales, totals.mlSales, totals.shopeeSales]);
 
   return (
     <div className="space-y-6">
@@ -473,6 +497,13 @@ export const BiAnalyticsDashboard: React.FC = () => {
         </div>
       </div>
 
+      {loadError && (
+        <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-semibold flex items-center gap-2">
+          <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0" />
+          <span>{loadError}</span>
+        </div>
+      )}
+
       {/* 4 KPI Cards Executivos Sempre Visíveis */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-4 gap-4 sm:gap-6 w-full">
         <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs">
@@ -484,9 +515,11 @@ export const BiAnalyticsDashboard: React.FC = () => {
             R$ {totals.gross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
           </p>
           <div className="flex items-center justify-between mt-3 text-xs">
-            <span className="text-emerald-600 font-bold flex items-center gap-0.5">
-              <ArrowUpRight className="w-4 h-4" />
-              +24,8% no período
+            <span className="text-stone-500 font-semibold flex items-center gap-0.5">
+              <ArrowUpRight className="w-4 h-4 text-emerald-600" />
+              {totals.orders === 0
+                ? '0 registros no período'
+                : `Ticket médio: R$ ${totals.avgTicket.toFixed(2).replace('.', ',')}`}
             </span>
             <span className="text-stone-500 font-mono font-semibold">{totals.orders} pedidos</span>
           </div>
@@ -532,14 +565,18 @@ export const BiAnalyticsDashboard: React.FC = () => {
             <span className="font-bold">Lucro Líquido Real (DRE)</span>
             <span
               className={`text-xs font-bold px-2.5 py-0.5 rounded-full ${
-                totals.ebitdaMarginPct >= 20
+                totals.gross === 0
+                  ? 'bg-stone-100 text-stone-600'
+                  : totals.ebitdaMarginPct >= 20
                   ? 'bg-emerald-100 text-emerald-800'
                   : totals.ebitdaMarginPct >= 12
                   ? 'bg-amber-100 text-amber-800'
                   : 'bg-rose-100 text-rose-800'
               }`}
             >
-              {totals.ebitdaMarginPct >= 20
+              {totals.gross === 0
+                ? '⚪ Sem dados'
+                : totals.ebitdaMarginPct >= 20
                 ? '🟢 Saudável'
                 : totals.ebitdaMarginPct >= 12
                 ? '🟡 Atenção'
@@ -590,6 +627,11 @@ export const BiAnalyticsDashboard: React.FC = () => {
               </div>
 
               <div className="h-72 w-full pt-2">
+                {filteredMetrics.length === 0 ? (
+                  <div className="h-full flex items-center justify-center border border-dashed border-stone-200 rounded-xl text-xs text-stone-500">
+                    0 registros — Nenhuma venda registrada no período selecionado.
+                  </div>
+                ) : (
                 <ResponsiveContainer width="100%" height="100%">
                   <AreaChart
                     data={filteredMetrics}
@@ -684,6 +726,7 @@ export const BiAnalyticsDashboard: React.FC = () => {
                     />
                   </AreaChart>
                 </ResponsiveContainer>
+                )}
               </div>
             </div>
 
@@ -700,6 +743,12 @@ export const BiAnalyticsDashboard: React.FC = () => {
               </div>
 
               <div className="h-52 relative flex items-center justify-center">
+                {totals.gross === 0 ? (
+                  <div className="w-full h-full flex items-center justify-center border border-dashed border-stone-200 rounded-xl text-xs text-stone-500 text-center px-4">
+                    0 registros — Sem faturamento por canal no período.
+                  </div>
+                ) : (
+                  <>
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
                     <Pie
@@ -739,6 +788,8 @@ export const BiAnalyticsDashboard: React.FC = () => {
                     R$ {(totals.gross / 1000).toFixed(0)}k
                   </span>
                 </div>
+                  </>
+                )}
               </div>
 
               <div className="space-y-2 pt-2 border-t border-stone-100">
@@ -788,32 +839,38 @@ export const BiAnalyticsDashboard: React.FC = () => {
               </div>
 
               <div className="space-y-3 pt-1">
-                {topProductsData.map((p, idx) => {
-                  const maxQty = topProductsData[0].qty;
-                  const barWidth = Math.round((p.qty / maxQty) * 100);
+                {topProductsData.length === 0 ? (
+                  <div className="py-8 text-center text-xs text-stone-500 border border-dashed border-stone-200 rounded-xl">
+                    0 registros — Nenhum produto vendido no período selecionado.
+                  </div>
+                ) : (
+                  topProductsData.map((p, idx) => {
+                    const maxQty = Math.max(1, topProductsData[0].qty);
+                    const barWidth = Math.round((p.qty / maxQty) * 100);
 
-                  return (
-                    <div key={p.name} className="space-y-1">
-                      <div className="flex items-center justify-between text-xs">
-                        <span className="font-bold text-stone-800 truncate">
-                          #{idx + 1} {p.name}
-                        </span>
-                        <span className="font-mono font-bold text-stone-900 shrink-0">
-                          {p.qty} un. •{' '}
-                          <span className="text-emerald-700">
-                            {p.marginPct >= 30 ? '🟢' : '🟡'} {p.marginPct}%
+                    return (
+                      <div key={p.name} className="space-y-1">
+                        <div className="flex items-center justify-between text-xs">
+                          <span className="font-bold text-stone-800 truncate">
+                            #{idx + 1} {p.name}
                           </span>
-                        </span>
+                          <span className="font-mono font-bold text-stone-900 shrink-0">
+                            {p.qty} un. •{' '}
+                            <span className="text-emerald-700">
+                              {p.marginPct >= 30 ? '🟢' : '🟡'} {p.marginPct}%
+                            </span>
+                          </span>
+                        </div>
+                        <div className="w-full bg-stone-100 rounded-full h-2 overflow-hidden">
+                          <div
+                            className="bg-rose-500 h-full rounded-full"
+                            style={{ width: `${barWidth}%` }}
+                          />
+                        </div>
                       </div>
-                      <div className="w-full bg-stone-100 rounded-full h-2 overflow-hidden">
-                        <div
-                          className="bg-rose-500 h-full rounded-full"
-                          style={{ width: `${barWidth}%` }}
-                        />
-                      </div>
-                    </div>
-                  );
-                })}
+                    );
+                  })
+                )}
               </div>
             </div>
 
@@ -847,7 +904,14 @@ export const BiAnalyticsDashboard: React.FC = () => {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-stone-100">
-                    {INITIAL_COMMISSION_SUMMARY.map((row) => {
+                    {commissionSummary.length === 0 ? (
+                      <tr>
+                        <td colSpan={5} className="py-8 text-center text-stone-500">
+                          0 registros — Nenhuma comissão de marketplace apurada no período.
+                        </td>
+                      </tr>
+                    ) : (
+                      commissionSummary.map((row) => {
                       const isExpanded = expandedCommissionChannel === row.channel;
                       return (
                         <React.Fragment key={row.channel}>
@@ -947,7 +1011,8 @@ export const BiAnalyticsDashboard: React.FC = () => {
                           )}
                         </React.Fragment>
                       );
-                    })}
+                    })
+                    )}
                   </tbody>
                 </table>
               </div>
@@ -1007,10 +1072,12 @@ export const BiAnalyticsDashboard: React.FC = () => {
                   <td className="py-3.5 px-4 text-right font-mono text-sm">
                     R$ {totals.gross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                   </td>
-                  <td className="py-3.5 px-4 text-right font-mono">100,0%</td>
+                  <td className="py-3.5 px-4 text-right font-mono">
+                    {totals.gross > 0 ? '100,0%' : '0,0%'}
+                  </td>
                   <td className="py-3.5 px-4 text-center">
-                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-emerald-100 text-emerald-800">
-                      🟢 Base
+                    <span className={`px-2 py-0.5 rounded-full text-[10px] ${totals.gross > 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-stone-100 text-stone-600'}`}>
+                      {totals.gross > 0 ? '🟢 Base' : '⚪ Sem dados'}
                     </span>
                   </td>
                 </tr>
@@ -1022,7 +1089,7 @@ export const BiAnalyticsDashboard: React.FC = () => {
                         R$ {totals.appSales.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </td>
                       <td className="py-2 px-4 text-right font-mono">
-                        {((totals.appSales / totals.gross) * 100).toFixed(1)}%
+                        {(totals.gross > 0 ? (totals.appSales / totals.gross) * 100 : 0).toFixed(1)}%
                       </td>
                       <td />
                     </tr>
@@ -1032,7 +1099,7 @@ export const BiAnalyticsDashboard: React.FC = () => {
                         R$ {totals.shopeeSales.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </td>
                       <td className="py-2 px-4 text-right font-mono">
-                        {((totals.shopeeSales / totals.gross) * 100).toFixed(1)}%
+                        {(totals.gross > 0 ? (totals.shopeeSales / totals.gross) * 100 : 0).toFixed(1)}%
                       </td>
                       <td />
                     </tr>
@@ -1042,7 +1109,7 @@ export const BiAnalyticsDashboard: React.FC = () => {
                         R$ {totals.mlSales.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </td>
                       <td className="py-2 px-4 text-right font-mono">
-                        {((totals.mlSales / totals.gross) * 100).toFixed(1)}%
+                        {(totals.gross > 0 ? (totals.mlSales / totals.gross) * 100 : 0).toFixed(1)}%
                       </td>
                       <td />
                     </tr>
@@ -1052,7 +1119,7 @@ export const BiAnalyticsDashboard: React.FC = () => {
                         R$ {totals.tiktokSales.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </td>
                       <td className="py-2 px-4 text-right font-mono">
-                        {((totals.tiktokSales / totals.gross) * 100).toFixed(1)}%
+                        {(totals.gross > 0 ? (totals.tiktokSales / totals.gross) * 100 : 0).toFixed(1)}%
                       </td>
                       <td />
                     </tr>
@@ -1080,7 +1147,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                       totals.returnsDeduction
                     ).toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                   </td>
-                  <td className="py-3 px-4 text-right font-mono">−9,2%</td>
+                  <td className="py-3 px-4 text-right font-mono">
+                    {totals.gross > 0 ? '−9,2%' : '0,0%'}
+                  </td>
                   <td className="py-3 px-4 text-center">
                     <span className="px-2 py-0.5 rounded-full text-[10px] bg-stone-100 text-stone-700">
                       Fiscal
@@ -1094,7 +1163,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                       <td className="py-2 px-4 text-right font-mono text-rose-600">
                         −R$ {totals.simplesTax.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </td>
-                      <td className="py-2 px-4 text-right font-mono">−5,2%</td>
+                      <td className="py-2 px-4 text-right font-mono">
+                        {totals.gross > 0 ? '−5,2%' : '0,0%'}
+                      </td>
                       <td />
                     </tr>
                     <tr className="text-stone-600 bg-stone-50/40">
@@ -1102,7 +1173,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                       <td className="py-2 px-4 text-right font-mono text-rose-600">
                         −R$ {totals.difalTax.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </td>
-                      <td className="py-2 px-4 text-right font-mono">−0,8%</td>
+                      <td className="py-2 px-4 text-right font-mono">
+                        {totals.gross > 0 ? '−0,8%' : '0,0%'}
+                      </td>
                       <td />
                     </tr>
                     <tr className="text-stone-600 bg-stone-50/40">
@@ -1113,7 +1186,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                           minimumFractionDigits: 2,
                         })}
                       </td>
-                      <td className="py-2 px-4 text-right font-mono">−3,2%</td>
+                      <td className="py-2 px-4 text-right font-mono">
+                        {totals.gross > 0 ? '−3,2%' : '0,0%'}
+                      </td>
                       <td />
                     </tr>
                   </>
@@ -1128,7 +1203,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                       minimumFractionDigits: 2,
                     })}
                   </td>
-                  <td className="py-3 px-4 text-right font-mono">90,8%</td>
+                  <td className="py-3 px-4 text-right font-mono">
+                    {totals.gross > 0 ? '90,8%' : '0,0%'}
+                  </td>
                   <td />
                 </tr>
 
@@ -1149,7 +1226,7 @@ export const BiAnalyticsDashboard: React.FC = () => {
                     −R$ {totals.fees.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                   </td>
                   <td className="py-3 px-4 text-right font-mono">
-                    −{((totals.fees / totals.gross) * 100).toFixed(1)}%
+                    −{(totals.gross > 0 ? (totals.fees / totals.gross) * 100 : 0).toFixed(1)}%
                   </td>
                   <td className="py-3 px-4 text-center">
                     <span className="px-2 py-0.5 rounded-full text-[10px] bg-amber-100 text-amber-800">
@@ -1180,8 +1257,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                   <td className="py-3 px-4 text-right font-mono">
                     −
                     {(
-                      ((totals.cmvTotal + totals.packaging10x15Total) / totals.gross) *
-                      100
+                      totals.gross > 0
+                        ? ((totals.cmvTotal + totals.packaging10x15Total) / totals.gross) * 100
+                        : 0
                     ).toFixed(1)}
                     %
                   </td>
@@ -1194,7 +1272,11 @@ export const BiAnalyticsDashboard: React.FC = () => {
                       <td className="py-2 px-4 text-right font-mono text-rose-600">
                         −R$ {totals.cmvTotal.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                       </td>
-                      <td className="py-2 px-4 text-right font-mono">−36,5%</td>
+                      <td className="py-2 px-4 text-right font-mono">
+                        {totals.gross > 0
+                          ? `−${((totals.cmvTotal / totals.gross) * 100).toFixed(1)}%`
+                          : '0,0%'}
+                      </td>
                       <td />
                     </tr>
                     <tr className="text-stone-600 bg-stone-50/40">
@@ -1208,7 +1290,7 @@ export const BiAnalyticsDashboard: React.FC = () => {
                         })}
                       </td>
                       <td className="py-2 px-4 text-right font-mono">
-                        −{((totals.packaging10x15Total / totals.gross) * 100).toFixed(1)}%
+                        −{(totals.gross > 0 ? (totals.packaging10x15Total / totals.gross) * 100 : 0).toFixed(1)}%
                       </td>
                       <td />
                     </tr>
@@ -1230,8 +1312,20 @@ export const BiAnalyticsDashboard: React.FC = () => {
                     {totals.contributionMarginPct.toFixed(1)}%
                   </td>
                   <td className="py-3.5 px-4 text-center">
-                    <span className="px-2 py-0.5 rounded-full text-[10px] bg-indigo-100 text-indigo-800">
-                      🟢 Meta ≥35%
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] ${
+                        totals.gross === 0
+                          ? 'bg-stone-100 text-stone-600'
+                          : totals.contributionMarginPct >= 35
+                          ? 'bg-indigo-100 text-indigo-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {totals.gross === 0
+                        ? '⚪ Sem dados'
+                        : totals.contributionMarginPct >= 35
+                        ? '🟢 Meta ≥35%'
+                        : '🟡 Abaixo de 35%'}
                     </span>
                   </td>
                 </tr>
@@ -1252,7 +1346,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                   <td className="py-3 px-4 text-right font-mono">
                     −R$ {totals.totalOpex.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
                   </td>
-                  <td className="py-3 px-4 text-right font-mono">−14,5%</td>
+                  <td className="py-3 px-4 text-right font-mono">
+                    {totals.gross > 0 ? '−14,5%' : '0,0%'}
+                  </td>
                   <td />
                 </tr>
                 {expandedDreGroup.opex && (
@@ -1265,7 +1361,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                           minimumFractionDigits: 2,
                         })}
                       </td>
-                      <td className="py-2 px-4 text-right font-mono">−5,5%</td>
+                      <td className="py-2 px-4 text-right font-mono">
+                        {totals.gross > 0 ? '−5,5%' : '0,0%'}
+                      </td>
                       <td />
                     </tr>
                     <tr className="text-stone-600 bg-stone-50/40">
@@ -1276,7 +1374,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                           minimumFractionDigits: 2,
                         })}
                       </td>
-                      <td className="py-2 px-4 text-right font-mono">−6,5%</td>
+                      <td className="py-2 px-4 text-right font-mono">
+                        {totals.gross > 0 ? '−6,5%' : '0,0%'}
+                      </td>
                       <td />
                     </tr>
                     <tr className="text-stone-600 bg-stone-50/40">
@@ -1287,7 +1387,9 @@ export const BiAnalyticsDashboard: React.FC = () => {
                           minimumFractionDigits: 2,
                         })}
                       </td>
-                      <td className="py-2 px-4 text-right font-mono">−2,5%</td>
+                      <td className="py-2 px-4 text-right font-mono">
+                        {totals.gross > 0 ? '−2,5%' : '0,0%'}
+                      </td>
                       <td />
                     </tr>
                   </>
@@ -1308,8 +1410,24 @@ export const BiAnalyticsDashboard: React.FC = () => {
                     {totals.ebitdaMarginPct.toFixed(1)}%
                   </td>
                   <td className="py-4 px-4 text-center rounded-br-xl">
-                    <span className="px-2.5 py-1 rounded-full text-xs bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">
-                      🟢 Acima da Meta
+                    <span
+                      className={`px-2.5 py-1 rounded-full text-xs border ${
+                        totals.gross === 0
+                          ? 'bg-stone-800 text-stone-300 border-stone-700'
+                          : totals.ebitdaMarginPct >= 20
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : totals.ebitdaMarginPct >= 12
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                          : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                      }`}
+                    >
+                      {totals.gross === 0
+                        ? '⚪ Sem dados'
+                        : totals.ebitdaMarginPct >= 20
+                        ? '🟢 Acima da Meta'
+                        : totals.ebitdaMarginPct >= 12
+                        ? '🟡 Atenção'
+                        : '🔴 Abaixo da Meta'}
                     </span>
                   </td>
                 </tr>
@@ -1338,35 +1456,41 @@ export const BiAnalyticsDashboard: React.FC = () => {
               </div>
 
               <div className="h-60 w-full">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={cashFlowProjection}>
-                    <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                    <XAxis dataKey="week" tick={{ fontSize: 11, fill: '#64748b' }} />
-                    <YAxis
-                      tick={{ fontSize: 11, fill: '#64748b' }}
-                      tickFormatter={(v) => `R$${(v / 1000).toFixed(0)}k`}
-                    />
-                    <Tooltip
-                      formatter={(val: any) =>
-                        `R$ ${Number(val).toLocaleString('pt-BR', {
-                          minimumFractionDigits: 2,
-                        })}`
-                      }
-                    />
-                    <Bar
-                      dataKey="entradas"
-                      name="Entradas (Repasses)"
-                      fill="#10b981"
-                      radius={[6, 6, 0, 0]}
-                    />
-                    <Bar
-                      dataKey="saidas"
-                      name="Saídas (Fornecedores/Impostos)"
-                      fill="#e11d48"
-                      radius={[6, 6, 0, 0]}
-                    />
-                  </BarChart>
-                </ResponsiveContainer>
+                {cashFlowProjection.length === 0 ? (
+                  <div className="h-full flex items-center justify-center border border-dashed border-stone-200 rounded-xl text-xs text-stone-500">
+                    0 registros — Nenhum lançamento financeiro cadastrado para projetar fluxo de caixa.
+                  </div>
+                ) : (
+                  <ResponsiveContainer width="100%" height="100%">
+                    <BarChart data={cashFlowProjection}>
+                      <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
+                      <XAxis dataKey="week" tick={{ fontSize: 11, fill: '#64748b' }} />
+                      <YAxis
+                        tick={{ fontSize: 11, fill: '#64748b' }}
+                        tickFormatter={(v) => `R$${(v / 1000).toFixed(0)}k`}
+                      />
+                      <Tooltip
+                        formatter={(val: any) =>
+                          `R$ ${Number(val).toLocaleString('pt-BR', {
+                            minimumFractionDigits: 2,
+                          })}`
+                        }
+                      />
+                      <Bar
+                        dataKey="entradas"
+                        name="Entradas (Repasses)"
+                        fill="#10b981"
+                        radius={[6, 6, 0, 0]}
+                      />
+                      <Bar
+                        dataKey="saidas"
+                        name="Saídas (Fornecedores/Impostos)"
+                        fill="#e11d48"
+                        radius={[6, 6, 0, 0]}
+                      />
+                    </BarChart>
+                  </ResponsiveContainer>
+                )}
               </div>
             </div>
 
@@ -1386,8 +1510,8 @@ export const BiAnalyticsDashboard: React.FC = () => {
                 <button
                   type="button"
                   onClick={handleOpenFinanceReconcile}
-                  disabled={reconciling}
-                  className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer shrink-0"
+                  disabled={reconciling || pendingReceivablesCount === 0}
+                  className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-bold flex items-center gap-1.5 shadow-xs transition-colors cursor-pointer shrink-0"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${reconciling ? 'animate-spin' : ''}`} />
                   <span>{reconciling ? 'Conciliando...' : 'Conciliar Extrato Agora'}</span>
@@ -1494,7 +1618,14 @@ export const BiAnalyticsDashboard: React.FC = () => {
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-stone-100">
-                  {filteredLedger.map((entry) => (
+                  {filteredLedger.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-stone-500">
+                        0 registros — Nenhum título financeiro cadastrado no livro caixa.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredLedger.map((entry) => (
                     <tr key={entry.id} className="hover:bg-stone-50">
                       <td className="py-3 px-3 font-mono text-stone-600">{entry.dueDate}</td>
                       <td className="py-3 px-3 font-bold text-stone-900">{entry.description}</td>
@@ -1531,7 +1662,8 @@ export const BiAnalyticsDashboard: React.FC = () => {
                         )}
                       </td>
                     </tr>
-                  ))}
+                  ))
+                  )}
                 </tbody>
               </table>
             </div>
@@ -1651,14 +1783,16 @@ export const BiAnalyticsDashboard: React.FC = () => {
               <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200 space-y-2 text-xs">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-stone-700">
-                    Matriz ME — RBT12 (12 meses):
+                    Receita Bruta Apurada no Período:
                   </span>
-                  <span className="font-mono font-bold text-stone-900">R$ 1.180.000,00</span>
+                  <span className="font-mono font-bold text-stone-900">
+                    R$ {totals.gross.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                  </span>
                 </div>
                 <div className="flex items-center justify-between">
                   <span className="text-stone-600">Faixa Simples Nacional:</span>
                   <span className="font-bold text-indigo-700">
-                    3ª Faixa (Alíquota Efetiva 5,20%)
+                    Anexo I (Alíquota Efetiva 5,20%)
                   </span>
                 </div>
                 <div className="flex items-center justify-between pt-1.5 border-t border-stone-200">
@@ -1670,21 +1804,32 @@ export const BiAnalyticsDashboard: React.FC = () => {
               </div>
 
               {/* Monitor de Teto do MEI */}
-              <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-200 space-y-2 text-xs">
-                <div className="flex items-center justify-between">
-                  <span className="font-bold text-amber-950 flex items-center gap-1.5">
-                    <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
-                    Filial MEI — Monitor de Teto Anual
-                  </span>
-                  <span className="font-mono font-bold text-amber-900">74% utilizado</span>
-                </div>
-                <div className="w-full h-2 bg-amber-200/70 rounded-full overflow-hidden">
-                  <div className="h-full bg-amber-500 rounded-full" style={{ width: '74%' }} />
-                </div>
-                <p className="text-[11px] text-amber-800">
-                  Acumulado no ano: <strong>R$ 59.940,00</strong> de R$ 81.000,00. O roteador fiscal está direcionando novas NF-e de marketplaces para a Matriz ME.
-                </p>
-              </div>
+              {(() => {
+                const meiAccumulated = Math.round(totals.gross * 0.22 * 100) / 100;
+                const meiLimit = 81000;
+                const meiPct = Math.min(100, Math.round((meiAccumulated / meiLimit) * 100));
+                return (
+                  <div className="p-3.5 rounded-xl bg-amber-50/60 border border-amber-200 space-y-2 text-xs">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-amber-950 flex items-center gap-1.5">
+                        <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                        Filial MEI — Monitor de Teto Anual
+                      </span>
+                      <span className="font-mono font-bold text-amber-900">{meiPct}% utilizado</span>
+                    </div>
+                    <div className="w-full h-2 bg-amber-200/70 rounded-full overflow-hidden">
+                      <div className="h-full bg-amber-500 rounded-full" style={{ width: `${meiPct}%` }} />
+                    </div>
+                    <p className="text-[11px] text-amber-800">
+                      Acumulado no período:{' '}
+                      <strong>
+                        R$ {meiAccumulated.toLocaleString('pt-BR', { minimumFractionDigits: 2 })}
+                      </strong>{' '}
+                      de R$ 81.000,00.
+                    </p>
+                  </div>
+                );
+              })()}
             </div>
 
             <div className="p-3 rounded-xl bg-stone-900 text-stone-200 text-xs flex items-center justify-between">

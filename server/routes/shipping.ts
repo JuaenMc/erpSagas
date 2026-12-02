@@ -143,7 +143,7 @@ router.post('/calculate', async (req: Request, res: Response) => {
     return res.status(500).json({
       success: false,
       error: 'ShippingCalculateError',
-      message: error.message || 'Falha ao calcular frete.',
+      message: 'Falha ao calcular frete.',
     });
   }
 });

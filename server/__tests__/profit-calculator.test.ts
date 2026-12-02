@@ -10,16 +10,29 @@ import {
   ChannelFeeConfigModel,
 } from '../../src/logic/profit-calculator';
 import { MarketplaceChannel, Product } from '../../src/types';
-import { INITIAL_PRODUCTS } from '../../src/data/mockData';
 
 describe('ProfitCalculatorService & Logic Unit Tests', () => {
   let service: ProfitCalculatorService;
 
   const mockProduct: Product = {
-    ...INITIAL_PRODUCTS[0],
     id: 'prod-test-01',
+    title: 'Vestido Floral Teste',
+    masterSku: 'VEST-FLORAL-01',
+    description: 'Produto fixture para testes unitários',
+    brand: 'sagas.moda',
     basePrice: 100.0,
     costPrice: 40.0,
+    categoryId: 'feminino',
+    categoryLabel: 'Feminino',
+    imageUrl: '',
+    secondaryImages: [],
+    weightGrams: 250,
+    dimensionsCm: { height: 4, width: 20, depth: 25 },
+    fiscal: { ncm: '6104.42.00', origem: 0, icmsCst: '102' },
+    tags: ['feminino'],
+    isActive: true,
+    channelListings: {} as Product['channelListings'],
+    createdAt: '2026-01-01T00:00:00.000Z',
     variations: [
       {
         id: 'var-test-01',
@@ -224,6 +237,77 @@ describe('ProfitCalculatorService & Logic Unit Tests', () => {
 
       const appSim = allSimulations.find(s => s.channel === 'APP_SAGAS');
       expect(appSim?.sellingPrice).toBe(95.0);
+    });
+  });
+
+  describe('Resiliência contra catálogo vazio, produto undefined, variations ausentes e SKUs órfãos', () => {
+    it('deve retornar métricas neutras (0 e isBelowBreakEven: false) quando o catálogo está vazio ou sellingPrice <= 0', () => {
+      const emptyService = new ProfitCalculatorService([], DEFAULT_CHANNEL_FEE_CONFIGS);
+
+      const resolved = emptyService.resolveProductAndVariation('prod-inexistente');
+      expect(resolved.product).toBeUndefined();
+      expect(resolved.variation).toBeUndefined();
+
+      const sim = emptyService.simulate('prod-inexistente', 'SHOPEE');
+      expect(sim.cmv).toBe(0);
+      expect(sim.sellingPrice).toBe(0);
+      expect(sim.netProfit).toBe(0);
+      expect(sim.marginPct).toBe(0);
+      expect(sim.totalDeductions).toBe(0);
+      expect(sim.isBelowBreakEven).toBe(false);
+      expect(sim.productId).toBe('prod-inexistente');
+
+      const directZero = simulateChannelProfit(40, 0, DEFAULT_CHANNEL_FEE_CONFIGS[1]);
+      expect(directZero.sellingPrice).toBe(0);
+      expect(directZero.netProfit).toBe(0);
+      expect(directZero.marginPct).toBe(0);
+      expect(directZero.totalDeductions).toBe(0);
+      expect(directZero.isBelowBreakEven).toBe(false);
+
+      const directNegative = simulateChannelProfit(40, -25, DEFAULT_CHANNEL_FEE_CONFIGS[1]);
+      expect(directNegative.sellingPrice).toBe(0);
+      expect(directNegative.netProfit).toBe(0);
+      expect(directNegative.marginPct).toBe(0);
+      expect(directNegative.totalDeductions).toBe(0);
+      expect(directNegative.isBelowBreakEven).toBe(false);
+
+      const suggested = emptyService.suggestPriceForMargin('prod-inexistente', 'SHOPEE', 30);
+      expect(suggested.cmv).toBe(0);
+      expect(Number.isFinite(suggested.suggestedPrice)).toBe(true);
+
+      const all = emptyService.simulateAllChannels('prod-inexistente');
+      expect(all.length).toBeGreaterThan(0);
+      expect(all.every((item) => item.marginPct === 0 && item.isBelowBreakEven === false)).toBe(true);
+    });
+
+    it('não deve fazer fallback silencioso para safeProducts[0] quando o ID/SKU não existe', () => {
+      const resolved = service.resolveProductAndVariation('SKU-ORFAO-999', 'VAR-ORFA');
+      expect(resolved.product).toBeUndefined();
+      expect(resolved.variation).toBeUndefined();
+
+      const sim = service.simulate('SKU-ORFAO-999', 'MERCADO_LIVRE');
+      expect(sim.cmv).toBe(0);
+      expect(sim.sellingPrice).toBe(0);
+      expect(sim.netProfit).toBe(0);
+      expect(sim.marginPct).toBe(0);
+      expect(sim.isBelowBreakEven).toBe(false);
+    });
+
+    it('não deve lançar exceção quando product.variations é undefined ao consultar um produto existente', () => {
+      const brokenProduct = {
+        ...mockProduct,
+        id: 'prod-sem-variations',
+        variations: undefined as unknown as Product['variations'],
+      };
+      const resilientService = new ProfitCalculatorService([brokenProduct], DEFAULT_CHANNEL_FEE_CONFIGS);
+
+      const resolved = resilientService.resolveProductAndVariation('prod-sem-variations', 'VAR-ORFA');
+      expect(resolved.product?.id).toBe('prod-sem-variations');
+      expect(resolved.variation).toBeUndefined();
+
+      const sim = resilientService.simulate('prod-sem-variations', 'MERCADO_LIVRE');
+      expect(sim.cmv).toBe(40.0);
+      expect(sim.sellingPrice).toBe(100.0);
     });
   });
 });

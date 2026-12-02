@@ -24,7 +24,7 @@ import {
   MarketplaceChannel,
 } from '../types';
 import { ActiveTab } from './Navbar';
-import { profitCalculatorService } from '../services/ProfitCalculatorService';
+import { ProfitCalculatorService } from '../services/ProfitCalculatorService';
 import apiClient from '../services/apiClient';
 
 interface DashboardViewProps {
@@ -128,12 +128,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const totalStock = useMemo(() => {
     if (products.length > 0) {
       return products.reduce(
-        (acc, p) => acc + p.variations.reduce((vAcc, v) => vAcc + v.stockReal, 0),
+        (acc, p) => acc + (p.variations || []).reduce((vAcc, v) => vAcc + Number(v.stockReal || 0), 0),
         0
       );
     }
     return dbStats?.totalPhysicalStock ?? 0;
   }, [products, dbStats]);
+
+  const localCalculator = useMemo(() => new ProfitCalculatorService(products), [products]);
 
   // Calcula lucro líquido e margem real
   const catalogMarginSummary = useMemo(() => {
@@ -143,13 +145,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     let warningListingsCount = 0;
 
     products.forEach((p) => {
-      const sims = profitCalculatorService.simulateAllChannels(p.id);
+      const sims = localCalculator.simulateAllChannels(p.id);
       sims.forEach((s) => {
         if (channelFilter === 'ALL' || s.channel === channelFilter) {
           totalSimulatedRev += s.sellingPrice;
           totalSimulatedProfit += s.netProfit;
-          if (s.marginPct < 15) criticalListingsCount++;
-          else if (s.marginPct < s.targetMarginPct) warningListingsCount++;
+          if (s.sellingPrice > 0) {
+            if (s.marginPct < 15) criticalListingsCount++;
+            else if (s.marginPct < s.targetMarginPct) warningListingsCount++;
+          }
         }
       });
     });
@@ -158,15 +162,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       totalSimulatedRev > 0 ? (totalSimulatedProfit / totalSimulatedRev) * 100 : 0;
 
     // Se houver pedidos reais no banco, usa o lucro líquido real agregado pelo Prisma
+    const useDbStats = period === '30d' && channelFilter === 'ALL' && dbStats;
     const realNetProfit =
-      period === '30d' && channelFilter === 'ALL' && dbStats && dbStats.activeOrdersCount > 0
+      useDbStats && dbStats.activeOrdersCount > 0
         ? dbStats.netProfit
         : totalRevenue > 0 && catalogAvgMargin > 0
         ? totalRevenue * (catalogAvgMargin / 100)
         : 0;
 
     const effectiveMarginPct =
-      totalRevenue > 0 && dbStats && dbStats.avgMarginPct > 0
+      useDbStats && totalRevenue > 0 && dbStats.avgMarginPct > 0
         ? dbStats.avgMarginPct
         : catalogAvgMargin;
 
@@ -176,19 +181,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       criticalListingsCount,
       warningListingsCount,
     };
-  }, [products, channelFilter, totalRevenue, period, dbStats]);
+  }, [products, localCalculator, channelFilter, totalRevenue, period, dbStats]);
 
   // Alertas de estoque crítico (<= 15 unidades)
   const lowStockVariations = useMemo(() => {
     return products
       .flatMap((p) =>
-        p.variations.map((v) => ({
+        (p.variations || []).map((v) => ({
           productId: p.id,
           productTitle: p.title,
           sku: v.sku,
           size: v.size,
           color: v.color,
-          stockReal: v.stockReal,
+          stockReal: Number(v.stockReal || 0),
           imageUrl: p.imageUrl,
         }))
       )
@@ -238,15 +243,47 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [orders]);
 
   const heatmapHours = ['09h', '12h', '15h', '18h', '20h', '22h'];
-  const heatmapDays = [
-    { day: 'Seg', scores: [25, 55, 40, 65, 85, 50] },
-    { day: 'Ter', scores: [30, 60, 45, 70, 90, 55] },
-    { day: 'Qua', scores: [28, 58, 50, 75, 95, 65] },
-    { day: 'Qui', scores: [35, 65, 55, 80, 98, 72] },
-    { day: 'Sex', scores: [45, 75, 68, 88, 100, 80] },
-    { day: 'Sáb', scores: [60, 85, 80, 75, 92, 70] },
-    { day: 'Dom', scores: [40, 65, 70, 82, 96, 78] },
-  ];
+  const heatmapDays = useMemo(() => {
+    const labels = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'];
+    const hourBuckets = [9, 12, 15, 18, 20, 22];
+    const counts = labels.map(() => hourBuckets.map(() => 0));
+
+    orders.forEach((o) => {
+      if (o.status === 'CANCELLED') return;
+      const d = new Date(o.createdAt);
+      if (isNaN(d.getTime())) return;
+      const dayIdx = (d.getDay() + 6) % 7; // Seg=0 ... Dom=6
+      const h = d.getHours();
+      let bucketIdx = 0;
+      for (let i = 0; i < hourBuckets.length; i++) {
+        if (h >= hourBuckets[i]) bucketIdx = i;
+      }
+      counts[dayIdx][bucketIdx] += 1;
+    });
+
+    const maxCount = Math.max(0, ...counts.flat());
+    return labels.map((day, dIdx) => ({
+      day,
+      scores: counts[dIdx].map((c) => (maxCount > 0 ? Math.round((c / maxCount) * 100) : 0)),
+    }));
+  }, [orders]);
+
+  const peakWindowLabel = useMemo(() => {
+    let bestScore = 0;
+    let bestHourIdx = -1;
+    heatmapDays.forEach((row) => {
+      row.scores.forEach((score, idx) => {
+        if (score > bestScore) {
+          bestScore = score;
+          bestHourIdx = idx;
+        }
+      });
+    });
+    if (bestScore === 0 || bestHourIdx < 0) {
+      return 'Sem dados no período';
+    }
+    return `Pico real: ${heatmapHours[bestHourIdx]}`;
+  }, [heatmapDays]);
 
   const todayStr = new Date().toISOString().slice(0, 10);
   const todayRevenue = useMemo(() => {
@@ -576,7 +613,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 Horários de Pico de Vendas
               </h3>
               <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-rose-50 text-rose-700 border border-rose-200">
-                Melhor janela: 19h–21h
+                {peakWindowLabel}
               </span>
             </div>
             <p className="text-sm text-stone-500 mt-0.5">
@@ -617,13 +654,17 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
 
           <div className="pt-2 border-t border-stone-100 flex items-center justify-between text-xs text-stone-600">
-            <span className="font-medium">Pico: Sexta e Quinta às 20h</span>
+            <span className="font-medium">
+              {orders.length === 0
+                ? '0 registros de pedidos no período'
+                : 'Distribuição real por dia e horário'}
+            </span>
             <button
               type="button"
               onClick={() => setActiveTab('flash_sales')}
               className="text-rose-600 hover:text-rose-700 font-bold cursor-pointer"
             >
-              Agendar Oferta às 20h →
+              Agendar Oferta →
             </button>
           </div>
         </div>
@@ -659,7 +700,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div className="space-y-2.5">
               {products.map((prod, idx) => {
                 const isExpanded = expandedProductRow === prod.id;
-                const sims = profitCalculatorService.simulateAllChannels(prod.id);
+                const sims = localCalculator.simulateAllChannels(prod.id);
                 const avgMargin =
                   sims.reduce((acc, s) => acc + s.marginPct, 0) / (sims.length || 1);
 
@@ -694,7 +735,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                             {prod.title}
                           </h4>
                           <p className="text-xs text-stone-500 font-mono mt-0.5">
-                            {prod.masterSku} • Custo: R$ {prod.costPrice.toFixed(2)}
+                            {prod.masterSku} • Custo: R$ {Number(prod.costPrice || 0).toFixed(2)}
                           </p>
                         </div>
                       </div>
@@ -702,7 +743,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <div className="flex items-center gap-3 shrink-0">
                         <div className="text-right">
                           <span className="font-extrabold text-stone-900 text-xs block">
-                            R$ {prod.basePrice.toFixed(2)}
+                            R$ {Number(prod.basePrice || 0).toFixed(2)}
                           </span>
                           <span className="text-[10px] font-bold text-emerald-700">
                             Margem média {avgMargin.toFixed(1)}%

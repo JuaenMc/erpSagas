@@ -1,131 +1,97 @@
+import crypto from 'crypto';
 import { Router, Request, Response } from 'express';
 import { MercadoPagoConfig, Preference, Payment } from 'mercadopago';
 import { prisma } from '../db';
 import { OrderStatus, StockMovementType } from '@prisma/client';
+import { optionalAuth, AuthRequest, verifyGuestOrderToken } from '../middleware/auth';
 
 const router = Router();
 
-function getMercadoPagoClient(customToken?: string): MercadoPagoConfig | null {
-  const token = customToken || process.env.MERCADOPAGO_ACCESS_TOKEN;
-  if (!token) return null;
-  return new MercadoPagoConfig({
-    accessToken: token.trim(),
-    options: { timeout: 10000 },
-  });
+function getClient(): MercadoPagoConfig | null {
+  const token = process.env.MERCADOPAGO_ACCESS_TOKEN;
+  return token ? new MercadoPagoConfig({ accessToken: token.trim(), options: { timeout: 10000 } }) : null;
 }
 
-/**
- * 1. POST /api/payment/create-preference
- * Criação de preferência do Mercado Pago Checkout Pro
- */
-router.post('/create-preference', async (req: Request, res: Response) => {
+async function findOwnedOrder(req: AuthRequest, orderId: string) {
+  const order = await prisma.order.findUnique({
+    where: { id: orderId },
+    include: { customer: true, items: { include: { variation: { include: { product: true } } } } },
+  });
+  if (!order) return null;
+  const guest = verifyGuestOrderToken(req);
+  const owner = req.user?.id
+    ? order.userId === req.user.id || order.customer.email?.toLowerCase() === req.user.email.toLowerCase()
+    : guest?.orderId === order.id || guest?.orderNumber === order.orderNumber;
+  return owner ? order : null;
+}
+
+router.post('/create-preference', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { items, payer, orderNumber, backUrls, notificationUrl, accessToken } = req.body;
+    const { orderId } = req.body || {};
+    if (typeof orderId !== 'string') return res.status(400).json({ success: false, error: 'ValidationError', message: 'orderId é obrigatório.' });
+    const order = await findOwnedOrder(req, orderId);
+    if (!order) return res.status(403).json({ success: false, error: 'Forbidden', message: 'Pedido não encontrado ou não pertence ao solicitante.' });
+    if (order.status !== OrderStatus.PENDING_PAYMENT) return res.status(409).json({ success: false, error: 'InvalidStatusError', message: 'Pedido não está aguardando pagamento.' });
 
-    const client = getMercadoPagoClient(accessToken);
-    if (!client) {
-      return res.status(400).json({
-        success: false,
-        error: 'MissingToken',
-        message: 'MERCADOPAGO_ACCESS_TOKEN não configurado no backend.',
-      });
-    }
-
+    const client = getClient();
+    if (!client) return res.status(400).json({ success: false, error: 'MissingToken', message: 'Gateway de pagamento não configurado.' });
+    const baseUrl = process.env.APP_PUBLIC_URL || 'https://sagas.moda';
     const preference = new Preference(client);
-
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-    const host = req.headers['x-forwarded-host'] || req.get('host') || 'sagas.moda';
-    const baseUrl = `${protocol}://${host}`;
-
-    const formattedItems = (items || []).map((it: any) => ({
-      id: String(it.id || it.productId || 'item'),
-      title: String(it.title || it.name || 'Produto SAGAS Moda'),
-      quantity: Number(it.quantity || 1),
-      unit_price: Number(Number(it.price || it.unit_price || 0).toFixed(2)),
-      currency_id: 'BRL',
-      picture_url: it.picture_url || it.image,
-    }));
-
     const response = await preference.create({
       body: {
-        items: formattedItems,
-        payer: {
-          email: payer?.email || 'cliente@sagas.moda',
-          name: payer?.name || payer?.fullName || 'Cliente SAGAS',
-        },
-        external_reference: String(orderNumber || `SG-${Date.now()}`),
-        back_urls: backUrls || {
-          success: `${baseUrl}/?status=approved&order=${orderNumber}`,
-          pending: `${baseUrl}/?status=pending&order=${orderNumber}`,
-          failure: `${baseUrl}/?status=failure&order=${orderNumber}`,
+        items: [
+          {
+            id: order.orderNumber,
+            title: `Pedido ${order.orderNumber} (${order.items.length} ${order.items.length === 1 ? 'item' : 'itens'})`,
+            quantity: 1,
+            unit_price: Number(Number(order.grossTotal).toFixed(2)),
+            currency_id: 'BRL',
+            picture_url: order.items[0]?.variation?.product?.coverImageUrl || undefined,
+          },
+        ],
+        external_reference: order.orderNumber,
+        notification_url: `${process.env.API_PUBLIC_URL || baseUrl}/api/payment/webhook`,
+        back_urls: {
+          success: `${baseUrl}/?status=approved&order=${order.orderNumber}`,
+          pending: `${baseUrl}/?status=pending&order=${order.orderNumber}`,
+          failure: `${baseUrl}/?status=failure&order=${order.orderNumber}`,
         },
         auto_return: 'approved',
-        notification_url: notificationUrl || `${baseUrl}/api/payment/webhook`,
       },
     });
-
-    return res.status(200).json({
-      success: true,
-      id: response.id,
-      init_point: response.init_point,
-      sandbox_init_point: response.sandbox_init_point,
-    });
-  } catch (error: any) {
-    console.error('Erro ao criar Preference Mercado Pago:', error);
-    return res.status(500).json({
-      success: false,
-      error: 'PreferenceCreationError',
-      message: error.message || 'Falha ao criar preferência de pagamento.',
-    });
+    return res.status(200).json({ success: true, id: response.id, init_point: response.init_point, sandbox_init_point: response.sandbox_init_point });
+  } catch {
+    return res.status(500).json({ success: false, error: 'PreferenceCreationError', message: 'Falha ao criar preferência de pagamento.' });
   }
 });
 
-/**
- * 2. POST /api/payment/create-pix
- * Criação de PIX transparente instantâneo com QR Code dinâmico e Copia-e-Cola
- */
-router.post('/create-pix', async (req: Request, res: Response) => {
+router.post('/create-pix', optionalAuth, async (req: AuthRequest, res: Response) => {
   try {
-    const { amount, description, payer, orderNumber, notificationUrl, accessToken } = req.body;
+    const { orderId } = req.body || {};
+    if (typeof orderId !== 'string') return res.status(400).json({ success: false, error: 'ValidationError', message: 'orderId é obrigatório.' });
+    const order = await findOwnedOrder(req, orderId);
+    if (!order) return res.status(403).json({ success: false, error: 'Forbidden', message: 'Pedido não encontrado ou não pertence ao solicitante.' });
+    if (order.status !== OrderStatus.PENDING_PAYMENT) return res.status(409).json({ success: false, error: 'InvalidStatusError', message: 'Pedido não está aguardando pagamento.' });
 
-    const client = getMercadoPagoClient(accessToken);
-    if (!client) {
-      return res.status(400).json({
-        success: false,
-        error: 'MissingToken',
-        message: 'MERCADOPAGO_ACCESS_TOKEN não configurado.',
-      });
-    }
-
+    const client = getClient();
+    if (!client) return res.status(400).json({ success: false, error: 'MissingToken', message: 'Gateway de pagamento não configurado.' });
     const payment = new Payment(client);
-
-    const protocol = req.headers['x-forwarded-proto'] || req.protocol || 'https';
-    const host = req.headers['x-forwarded-host'] || req.get('host') || 'sagas.moda';
-    const baseUrl = `${protocol}://${host}`;
-
-    const cleanCpf = (payer?.cpf || '19119119100').replace(/\D/g, '');
-
+    const baseUrl = process.env.API_PUBLIC_URL || process.env.APP_PUBLIC_URL || 'https://sagas.moda';
     const response = await payment.create({
       body: {
-        transaction_amount: Number(Number(amount).toFixed(2)),
-        description: description || `Pedido ${orderNumber} - SAGAS.MODA`,
+        transaction_amount: Number(Number(order.grossTotal).toFixed(2)),
+        description: `Pedido ${order.orderNumber} - SAGAS.MODA`,
         payment_method_id: 'pix',
-        external_reference: String(orderNumber),
+        external_reference: order.orderNumber,
+        notification_url: `${baseUrl}/api/payment/webhook`,
         payer: {
-          email: payer?.email || 'cliente@sagas.moda',
-          first_name: payer?.name?.split(' ')[0] || 'Cliente',
-          last_name: payer?.name?.split(' ').slice(1).join(' ') || 'SAGAS',
-          identification: {
-            type: 'CPF',
-            number: cleanCpf.length === 11 ? cleanCpf : '19119119100',
-          },
+          email: order.customer.email || 'cliente@sagas.moda',
+          first_name: order.customer.fullName?.split(' ')[0] || 'Cliente',
+          last_name: order.customer.fullName?.split(' ').slice(1).join(' ') || 'SAGAS',
         },
-        notification_url: notificationUrl || `${baseUrl}/api/payment/webhook`,
       },
     });
-
     const transactionData = response.point_of_interaction?.transaction_data;
-
     return res.status(200).json({
       success: true,
       paymentId: response.id,
@@ -135,164 +101,98 @@ router.post('/create-pix', async (req: Request, res: Response) => {
       qrCodeBase64: transactionData?.qr_code_base64 || '',
       ticketUrl: transactionData?.ticket_url || '',
     });
-  } catch (error: any) {
-    console.error('Erro ao gerar Pix Mercado Pago:', error);
-    return res.status(500).json({
-      success: false,
-      error: 'PixCreationError',
-      message: error.message || 'Falha ao gerar Pix.',
-    });
+  } catch {
+    return res.status(500).json({ success: false, error: 'PixCreationError', message: 'Falha ao gerar Pix.' });
   }
 });
 
-/**
- * 3. POST /api/payment/webhook
- * Webhook IPN oficial do Mercado Pago para confirmação de pagamento e baixa de estoque
- */
+function validWebhookSignature(req: Request, body: any): boolean {
+  const secret = process.env.MERCADOPAGO_WEBHOOK_SECRET;
+  if (!secret) return false;
+  const signature = String(req.headers['x-signature'] || '');
+  const requestId = String(req.headers['x-request-id'] || '');
+  if (!requestId) return false;
+  const parts = Object.fromEntries(signature.split(',').map((part) => {
+    const index = part.indexOf('=');
+    return index >= 0 ? [part.slice(0, index).trim(), part.slice(index + 1).trim()] : ['', ''];
+  }));
+  const ts = parts.ts;
+  const v1 = parts.v1;
+  if (!ts || !v1 || !/^\d+$/.test(ts)) return false;
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false;
+  const dataId = String(body?.data?.id || req.query['data.id'] || req.query.id || '');
+  const manifest = `id:${dataId};request-id:${requestId};ts:${ts};`;
+  const expected = crypto.createHmac('sha256', secret).update(manifest).digest('hex');
+  const expectedBuffer = Buffer.from(expected, 'utf8');
+  const suppliedBuffer = Buffer.from(v1, 'utf8');
+  return expectedBuffer.length === suppliedBuffer.length && crypto.timingSafeEqual(expectedBuffer, suppliedBuffer);
+}
+
 router.post('/webhook', async (req: Request, res: Response) => {
+  if (req.body?.mockApproved) return res.status(401).json({ success: false, error: 'InvalidWebhook', message: 'Webhook inválido.' });
+  if (!validWebhookSignature(req, req.body)) return res.status(401).json({ success: false, error: 'InvalidWebhook', message: 'Assinatura inválida.' });
+
   try {
-    const query = req.query;
-    const body = req.body;
+    const paymentId = req.body?.data?.id || req.query['data.id'] || req.query.id;
+    if (!paymentId) return res.status(200).send('OK');
+    const client = getClient();
+    if (!client) return res.status(401).json({ success: false, error: 'InvalidWebhook', message: 'Gateway não configurado.' });
+    const paymentData = await new Payment(client).get({ id: String(paymentId) });
+    if (paymentData.status !== 'approved' || paymentData.currency_id !== 'BRL') return res.status(200).send('OK');
 
-    const paymentId = body?.data?.id || query['data.id'] || query.id;
-    const topic = query.topic || body?.type || query.type;
-
-    console.log(`[Mercado Pago Webhook] Recebido: paymentId=${paymentId}, topic=${topic}`);
-
-    // Simulação para testes de integração automática
-    if (body?.mockApproved && (body?.orderId || body?.external_reference)) {
-      const orderRef = body.orderId || body.external_reference;
-      await processApprovedPayment(orderRef, String(paymentId || `mock-${Date.now()}`));
-      return res.status(200).json({ success: true, message: 'Mock payment processed' });
-    }
-
-    if (paymentId && (topic === 'payment' || body?.action?.startsWith('payment.'))) {
-      const client = getMercadoPagoClient();
-      if (client) {
-        const payment = new Payment(client);
-        const paymentData = await payment.get({ id: String(paymentId) });
-
-        console.log(`[Mercado Pago Webhook] Status pagamento ${paymentId}: ${paymentData.status} (Pedido: ${paymentData.external_reference})`);
-
-        if (paymentData.status === 'approved') {
-          const orderRef = paymentData.external_reference;
-          if (orderRef) {
-            await processApprovedPayment(orderRef, String(paymentId));
-          }
-        }
-      }
-    }
-
-    return res.status(200).send('OK');
-  } catch (error: any) {
-    console.error('Erro no webhook Mercado Pago:', error);
-    return res.status(200).send('Webhook recebido');
-  }
-});
-
-/**
- * Baixa transacional de estoque e atualização de pedido no banco Neon
- */
-async function processApprovedPayment(orderRef: string, externalPaymentId: string) {
-  try {
-    let order = await prisma.order.findUnique({
-      where: { id: orderRef },
+    const order = await prisma.order.findFirst({
+      where: { OR: [{ id: String(paymentData.external_reference) }, { orderNumber: String(paymentData.external_reference) }] },
       include: { items: true },
     });
-
-    if (!order) {
-      order = await prisma.order.findFirst({
-        where: { orderNumber: orderRef },
-        include: { items: true },
-      });
+    if (!order) return res.status(200).send('OK');
+    if (Math.abs(Number(paymentData.transaction_amount) - Number(order.grossTotal)) > 0.01) {
+      return res.status(401).json({ success: false, error: 'InvalidAmount', message: 'Valor do pagamento diverge do pedido.' });
     }
+    await processApprovedPayment(order.id, String(paymentId));
+    return res.status(200).send('OK');
+  } catch {
+    return res.status(200).send('OK');
+  }
+});
 
-    if (!order) {
-      console.warn(`[processApprovedPayment] Pedido ${orderRef} não encontrado no banco.`);
-      return;
-    }
-
-    if (order.status === OrderStatus.PAID) {
-      console.log(`[processApprovedPayment] Pedido ${order.orderNumber} já está como PAID.`);
-      return;
-    }
-
-    const warehouse = (await prisma.warehouse.findFirst({ where: { code: 'CD-SP-01' } })) || (await prisma.warehouse.findFirst());
+async function processApprovedPayment(orderId: string, externalPaymentId: string) {
+  await prisma.$transaction(async (tx) => {
+    const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
+    if (!order || order.status !== OrderStatus.PENDING_PAYMENT) return;
+    const warehouse = await tx.warehouse.findFirst({ where: { code: 'CD-SP-01' } }) || await tx.warehouse.findFirst();
     if (!warehouse) return;
 
-    await prisma.$transaction(async (tx) => {
-      // Baixar estoque de cada item do pedido
-      for (const item of order!.items) {
-        const stockRows: any[] = await tx.$queryRaw`
-          SELECT id, "stockPhysical", "stockReservedOrder"
-          FROM "WarehouseStock"
-          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${item.variationId}
-          FOR UPDATE
-        `;
-
-        if (stockRows && stockRows.length > 0) {
-          const st = stockRows[0];
-          const newPhysical = Math.max(0, Number(st.stockPhysical) - item.quantity);
-          const newReserved = Math.max(0, Number(st.stockReservedOrder) - item.quantity);
-
-          await tx.warehouseStock.update({
-            where: { id: st.id },
-            data: {
-              stockPhysical: newPhysical,
-              stockReservedOrder: newReserved,
-            },
-          });
-
-          await tx.stockMovement.create({
-            data: {
-              warehouseStockId: st.id,
-              type: StockMovementType.SALE_OUT,
-              quantity: -item.quantity,
-              balanceAfter: newPhysical,
-              referenceDocument: order!.id,
-              notes: `Baixa automática via Webhook Mercado Pago (ID Pagamento: ${externalPaymentId})`,
-            },
-          });
-        }
-      }
-
-      // Atualizar pedido para PAID
-      await tx.order.update({
-        where: { id: order!.id },
+    for (const item of order.items) {
+      const stockRows: any[] = await tx.$queryRaw`
+        SELECT id, "stockPhysical", "stockReservedOrder"
+        FROM "WarehouseStock"
+        WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${item.variationId}
+        FOR UPDATE
+      `;
+      if (!stockRows.length) continue;
+      const stock = stockRows[0];
+      const physical = Math.max(0, Number(stock.stockPhysical) - item.quantity);
+      const reserved = Math.max(0, Number(stock.stockReservedOrder) - item.quantity);
+      await tx.warehouseStock.update({
+        where: { id: stock.id },
+        data: { stockPhysical: physical, stockReservedOrder: reserved },
+      });
+      await tx.stockMovement.create({
         data: {
-          status: OrderStatus.PAID,
-          paymentStatus: 'APPROVED',
-          paymentId: externalPaymentId,
-          paidAt: new Date(),
+          warehouseStockId: stock.id,
+          type: StockMovementType.SALE_OUT,
+          quantity: -item.quantity,
+          balanceAfter: physical,
+          referenceDocument: order.id,
+          notes: `Baixa via webhook Mercado Pago ${externalPaymentId}`,
         },
       });
-
-      // Atualizar estatísticas do cliente
-      await tx.customer.update({
-        where: { id: order!.customerId },
-        data: {
-          ordersCount: { increment: 1 },
-          ltvTotal: { increment: order!.grossTotal },
-          lastPurchaseAt: new Date(),
-        },
-      });
-
-      // Registrar auditoria
-      await tx.auditLog.create({
-        data: {
-          tenantId: order!.tenantId,
-          entityName: 'Order',
-          entityId: order!.id,
-          action: 'PAYMENT_APPROVED_WEBHOOK',
-          afterState: { status: 'PAID', paymentId: externalPaymentId },
-        },
-      });
+    }
+    await tx.order.update({
+      where: { id: order.id },
+      data: { status: OrderStatus.PAID, paymentStatus: 'APPROVED', paymentId: externalPaymentId, paidAt: new Date() },
     });
-
-    console.log(`[processApprovedPayment] SUCESSO! Pedido ${order.orderNumber} marcado como PAID e estoque baixado.`);
-  } catch (err: any) {
-    console.error('[processApprovedPayment] Erro ao processar pagamento:', err.message);
-  }
+  });
 }
 
 export default router;

@@ -1,7 +1,20 @@
 import 'dotenv/config';
 import express, { Request, Response, NextFunction } from 'express';
 import cors from 'cors';
-import jwt from 'jsonwebtoken';
+import rateLimit from 'express-rate-limit';
+import { requireAdmin } from './middleware/auth';
+import { assistantGuard } from './middleware/assistantGuard';
+import {
+  assistantRateLimiter,
+  shippingRateLimiter,
+  ordersRateLimiter,
+  paymentsRateLimiter,
+  agentM2MRateLimiter,
+  loginRateLimiter,
+  registerRateLimiter,
+  couponRateLimiter,
+} from './middleware/rateLimiters';
+import { recordSecurityAudit } from './services/auditService';
 import productsRouter from './routes/products';
 import ordersRouter from './routes/orders';
 import couponsRouter from './routes/coupons';
@@ -18,15 +31,10 @@ import agentApiRouter from './routes/agent-api';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
-const JWT_SECRET = process.env.JWT_SECRET || 'sagas_jwt_secret_key_2025_omnichannel';
-
-// Chave interna de API para operações administrativas do ERP
-const ERP_API_KEY = process.env.ERP_INTERNAL_API_KEY || 'sagas_erp_sec_9f8a3c2b1e4d7f6a5b8c9d0e1f2a3b4c';
-const ALLOWED_API_KEYS = new Set([
-  ERP_API_KEY,
-  'sagas_erp_sec_9f8a3c2b1e4d7f6a5b8c9d0e1f2a3b4c',
-  'sagas_erp_prod_e8d7c6b5a49382710f1e2d3c4b5a69788796a5b4c3d2e1f0123456789abcdef0',
-]);
+if (process.env.NODE_ENV === 'production' && !process.env.ERP_INTERNAL_API_KEY) {
+  throw new Error('ERP_INTERNAL_API_KEY is required in production.');
+}
+app.set('trust proxy', 1);
 
 // ============================================================================
 // 1. SEGURANÇA: HEADERS HTTP & CORS RESTRITO (C4)
@@ -35,6 +43,11 @@ app.use((_req: Request, res: Response, next: NextFunction) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  if (process.env.NODE_ENV === 'production') {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
 
@@ -44,13 +57,17 @@ const allowedOrigins = [
   'https://erp.sagas.moda',
   'https://erpsagas.onrender.com',
   'https://erp-sagas.vercel.app',
-  'http://localhost:3000',
-  'http://localhost:5173',
-  'http://localhost:5174',
-  'http://localhost:4173',
-  'http://127.0.0.1:5173',
-  'http://127.0.0.1:3000',
 ];
+if (process.env.NODE_ENV !== 'production') {
+  allowedOrigins.push(
+    'http://localhost:3000',
+    'http://localhost:5173',
+    'http://localhost:5174',
+    'http://localhost:4173',
+    'http://127.0.0.1:5173',
+    'http://127.0.0.1:3000'
+  );
+}
 
 app.use(
   cors({
@@ -58,12 +75,7 @@ app.use(
       if (
         !origin ||
         allowedOrigins.includes(origin) ||
-        origin.endsWith('.onrender.com') ||
-        origin.endsWith('.vercel.app') ||
-        origin.endsWith('.run.app') ||
-        origin.endsWith('.sagas.moda') ||
-        origin.startsWith('http://localhost:') ||
-        origin.startsWith('http://127.0.0.1:')
+        (process.env.NODE_ENV !== 'production' && (origin.startsWith('http://localhost:') || origin.startsWith('http://127.0.0.1:')))
       ) {
         callback(null, true);
       } else {
@@ -76,82 +88,52 @@ app.use(
       'Authorization',
       'X-Tenant-Slug',
       'x-api-key',
+      'X-ERP-API-KEY',
+      'x-erp-api-key',
       'x-agent-api-key',
       'x-agent-id',
+      'X-Order-Token',
+      'x-order-token',
     ],
     credentials: true,
   })
 );
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '512kb' }));
 
 // ============================================================================
 // 2. RATE LIMITING POR IP EM MEMÓRIA (300 requisições / 15 minutos)
 // ============================================================================
-const rateLimitStore = new Map<string, { count: number; resetAt: number }>();
-const WINDOW_MS = 15 * 60 * 1000;
-const MAX_REQUESTS = 300;
-
-app.use('/api', (req: Request, res: Response, next: NextFunction) => {
-  const ip =
-    (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-    req.socket.remoteAddress ||
-    '127.0.0.1';
-  const now = Date.now();
-  const entry = rateLimitStore.get(ip);
-
-  if (!entry || now > entry.resetAt) {
-    rateLimitStore.set(ip, { count: 1, resetAt: now + WINDOW_MS });
-    return next();
-  }
-
-  entry.count += 1;
-  if (entry.count > MAX_REQUESTS) {
-    return res.status(429).json({
-      success: false,
-      error: 'TooManyRequests',
-      message: 'Limite de requisições excedido para este IP. Tente novamente em 15 minutos.',
-    });
-  }
-  next();
+const testMode = process.env.NODE_ENV === 'test';
+const globalLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: testMode ? 10000 : 300,
+  standardHeaders: true,
+  legacyHeaders: false,
 });
+app.use('/api', globalLimiter);
 
 // ============================================================================
 // 3. MIDDLEWARE DE AUTENTICAÇÃO POR API KEY OU JWT ADMIN PARA ROTAS SENSÍVEIS
 // ============================================================================
-export function requireApiKey(req: Request, res: Response, next: NextFunction) {
-  const providedKey = req.headers['x-api-key'] || req.query.apiKey;
-  if (typeof providedKey === 'string' && ALLOWED_API_KEYS.has(providedKey)) {
-    return next();
-  }
-
-  const authHeader = req.headers.authorization;
-  if (authHeader && authHeader.startsWith('Bearer ')) {
-    const token = authHeader.split(' ')[1];
-    if (ALLOWED_API_KEYS.has(token)) {
-      return next();
-    }
-    try {
-      jwt.verify(token, JWT_SECRET);
-      return next();
-    } catch {
-      // Continua para resposta 401 abaixo
-    }
-  }
-
-  return res.status(401).json({
-    success: false,
-    error: 'UnauthorizedError',
-    message: 'Chave de API (x-api-key) ou Token JWT ausente ou inválido para esta operação administrativa.',
-  });
-}
+export { requireAdmin as requireApiKey };
 
 // ============================================================================
 // 4. LOG DE AUDITORIA DE REQUISIÇÕES
 // ============================================================================
-app.use((req: Request, _res: Response, next: NextFunction) => {
+app.use((req: Request, res: Response, next: NextFunction) => {
   const timestamp = new Date().toISOString();
-  console.log(`[${timestamp}] ${req.method} ${req.originalUrl}`);
+  const started = Date.now();
+  res.on('finish', () => {
+    console.log(JSON.stringify({
+      timestamp,
+      ip: req.ip,
+      method: req.method,
+      path: req.path,
+      statusCode: res.statusCode,
+      durationMs: Date.now() - started,
+    }));
+  });
   next();
 });
 
@@ -169,12 +151,48 @@ app.get('/api/health', (_req: Request, res: Response) => {
 // ============================================================================
 // 6. PROTEÇÃO DE ESCRITA EM PRODUTOS E ESTOQUE (C4)
 // ============================================================================
-app.post('/api/products', requireApiKey);
-app.put('/api/products/:id', requireApiKey);
-app.patch('/api/products/:id/stock', requireApiKey);
-app.delete('/api/products/:id', requireApiKey);
-app.post('/api/stock/adjust', requireApiKey);
-app.post('/api/orders/expire-pending', requireApiKey);
+app.post('/api/products', requireAdmin);
+app.put('/api/products/:id', requireAdmin);
+app.patch('/api/products/:id/stock', requireAdmin);
+app.delete('/api/products/:id', requireAdmin);
+app.get('/api/stock', requireAdmin);
+app.get('/api/stock/:variationId', requireAdmin);
+app.post('/api/stock/movement', requireAdmin);
+app.post('/api/orders/expire-pending', requireAdmin);
+app.put('/api/orders/:id/status', requireAdmin);
+app.post('/api/orders/:id/payment-confirmed', requireAdmin);
+app.get('/api/coupons', requireAdmin);
+app.post('/api/coupons', requireAdmin);
+app.post('/api/combos', requireAdmin);
+app.put('/api/combos/:id', requireAdmin);
+app.delete('/api/combos/:id', requireAdmin);
+
+app.post('/api/auth/login', loginRateLimiter);
+app.post('/api/auth/register', registerRateLimiter);
+app.post('/api/coupons/validate', couponRateLimiter);
+app.post('/api/shipping/calculate', shippingRateLimiter);
+app.post('/api/orders', ordersRateLimiter);
+app.post('/api/payment/create-preference', paymentsRateLimiter);
+app.post('/api/payment/create-pix', paymentsRateLimiter);
+app.post('/api/v2/agent/cart/create', agentM2MRateLimiter);
+app.get('/api/v2/agent/config', requireAdmin);
+app.get('/api/v2/agent/logs', requireAdmin);
+const agentMutationAudit = (action: string) => (req: Request, _res: Response, next: NextFunction) => {
+  void recordSecurityAudit({
+    actorUserId: (req as any).user?.id,
+    ipAddress: req.ip,
+    userAgent: req.headers['user-agent'] as string,
+    action,
+    entityName: 'Agent',
+    entityId: req.params.id || 'agent-config',
+  }).catch(() => undefined);
+  next();
+};
+app.post('/api/v2/agent/keys', requireAdmin, agentMutationAudit('AGENT_ADMIN_MUTATION'));
+app.patch('/api/v2/agent/keys/:id/toggle', requireAdmin, agentMutationAudit('AGENT_ADMIN_MUTATION'));
+app.delete('/api/v2/agent/keys/:id', requireAdmin, agentMutationAudit('AGENT_ADMIN_MUTATION'));
+app.put('/api/v2/agent/pricing-rules', requireAdmin, agentMutationAudit('AGENT_ADMIN_MUTATION'));
+app.post('/api/v2/agent/assistant', assistantRateLimiter, assistantGuard);
 
 // ============================================================================
 // 7. REGISTRO DE ROTAS DA API
@@ -200,17 +218,17 @@ app.use((req: Request, res: Response) => {
   res.status(404).json({
     success: false,
     error: 'NotFoundError',
-    message: `Rota não encontrada: ${req.method} ${req.originalUrl}`,
+    message: `Rota não encontrada: ${req.method} ${req.path}`,
   });
 });
 
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('[API Error]:', err);
+  console.error('[API Error]:', err?.name || 'InternalServerError');
   const statusCode = err.statusCode || 500;
   res.status(statusCode).json({
     success: false,
-    error: err.name || 'InternalServerError',
-    message: err.message || 'Erro interno no servidor ERP.',
+    error: statusCode >= 500 ? 'InternalServerError' : (err.name || 'RequestError'),
+    message: statusCode >= 500 ? 'Erro interno no servidor ERP.' : (err.message || 'Requisição inválida.'),
   });
 });
 

@@ -1,9 +1,12 @@
 import { Router, Request, Response, NextFunction } from 'express';
-import { PrismaClient, OrderStatus, MarketplaceChannel, StockMovementType } from '@prisma/client';
+import { OrderStatus, MarketplaceChannel, StockMovementType } from '@prisma/client';
+import { prisma } from '../db';
 import crypto from 'crypto';
+import { optionalAuth, requireAuth, requireAdmin, signGuestOrderToken, verifyGuestOrderToken, AuthRequest } from '../middleware/auth';
+import { calculateShippingCost } from '../services/shippingService';
+import { encryptPii } from '../utils/piiCrypto';
 
 const router = Router();
-const prisma = new PrismaClient();
 
 // Helper para gerar hash determinístico para cliente Firebase / LGPD
 function generateCustomerHash(identifier: string): string {
@@ -39,7 +42,7 @@ export async function expirePendingOrders(maxAgeMinutes = 30): Promise<string[]>
       await prisma.$transaction(async (tx) => {
         const fullOrder = await tx.order.findUnique({
           where: { id: ord.id },
-          include: { items: true },
+          include: { items: true, customer: true },
         });
 
         if (fullOrder && fullOrder.status === OrderStatus.PENDING_PAYMENT) {
@@ -111,7 +114,7 @@ setInterval(() => {
  * A1. POST /api/orders
  * Criação transacional de pedido com reserva de estoque (PENDING_PAYMENT) e idempotência
  */
-router.post('/', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/', optionalAuth, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const {
       externalId,
@@ -121,14 +124,24 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       shipping,
       paymentMethod = 'PIX',
       couponCode,
+      addressId,
     } = req.body;
 
-    if (!items || !Array.isArray(items) || items.length === 0) {
+    if (!items || !Array.isArray(items) || items.length < 1 || items.length > 50) {
       return res.status(400).json({
         success: false,
         error: 'ValidationError',
         message: 'O pedido deve conter ao menos um item com variationId e quantity.',
       });
+    }
+    for (const item of items) {
+      if (!Number.isInteger(item?.quantity) || item.quantity < 1 || item.quantity > 50) {
+        return res.status(400).json({
+          success: false,
+          error: 'ValidationError',
+          message: 'Cada quantity deve ser um inteiro entre 1 e 50.',
+        });
+      }
     }
 
     // 1. Idempotência: se externalId foi fornecido e já existe, retornar 200 com pedido existente
@@ -147,6 +160,25 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       });
 
       if (existingOrder) {
+        const isAdmin = req.user?.role === 'ADMIN' || req.user?.role === 'SUPER_ADMIN';
+        if (existingOrder.userId) {
+          if (!isAdmin && req.user?.id !== existingOrder.userId) {
+            return res.status(409).json({
+              success: false,
+              error: 'DuplicateExternalId',
+              message: 'Pedido duplicado.',
+            });
+          }
+        } else {
+          const guest = verifyGuestOrderToken(req);
+          if (!isAdmin && guest?.orderId !== existingOrder.id) {
+            return res.status(409).json({
+              success: false,
+              error: 'DuplicateExternalId',
+              message: 'Pedido duplicado.',
+            });
+          }
+        }
         console.log(`[POST /api/orders] Idempotência acionada para externalId=${externalId} (Pedido: ${existingOrder.orderNumber})`);
         return res.status(200).json({
           success: true,
@@ -180,43 +212,84 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
     });
 
     // 2. Execução da Transação Atômica com Bloqueio de Concorrência
-    const transactionResult = await prisma.$transaction(async (tx) => {
+    const createOrderTransaction = () => prisma.$transaction(async (tx) => {
       // 2a. Upsert do Cliente (espelhamento Firebase -> Postgres)
-      const customerIdentifier = customer?.firebaseUid || customer?.email || customer?.phone || `anon-${Date.now()}`;
+      if (addressId) {
+        if (!req.user?.id) {
+          const err: any = new Error('Endereço exige login.');
+          err.statusCode = 401;
+          throw err;
+        }
+        const ownedAddress = await tx.address.findFirst({ where: { id: String(addressId), userId: req.user.id } });
+        if (!ownedAddress) {
+          const err: any = new Error('Endereço não pertence ao usuário autenticado.');
+          err.statusCode = 403;
+          throw err;
+        }
+      }
+      const authenticatedUserId =
+        req.user?.id && req.user.id !== 'internal-service' ? req.user.id : undefined;
+      const trustedFirebaseUid =
+        req.user?.id === 'internal-service' ? customer?.firebaseUid?.trim() : undefined;
+      const customerIdentifier =
+        authenticatedUserId ||
+        trustedFirebaseUid ||
+        customer?.email?.trim().toLowerCase() ||
+        customer?.phone?.trim() ||
+        `anon-${Date.now()}`;
       const cpfHash = generateCustomerHash(customerIdentifier);
       const customerName = customer?.name || customer?.fullName || 'Cliente SAGAS';
       const customerEmail = customer?.email || `${customerIdentifier}@app.sagas.moda`;
       const customerPhone = customer?.phone || '11999999999';
 
+      const isAuthenticatedOrTrusted = Boolean(authenticatedUserId || trustedFirebaseUid);
       const customerRecord = await tx.customer.upsert({
         where: { cpfHash },
-        update: {
-          fullName: customerName,
-          email: customerEmail,
-          phone: customerPhone,
-          updatedAt: new Date(),
-        },
+        update: isAuthenticatedOrTrusted
+          ? {
+              fullName: customerName,
+              email: customerEmail,
+              phone: customerPhone,
+              updatedAt: new Date(),
+            }
+          : {},
         create: {
           tenantId: tenant.id,
           fullName: customerName,
           cpfHash,
-          cpfEnc: Buffer.from(customerIdentifier).toString('base64'),
+          cpfEnc: encryptPii(customerIdentifier),
           email: customerEmail,
           phone: customerPhone,
           AcquisitionChannel: MarketplaceChannel.APP_SAGAS,
         },
       });
 
-      // 2b. Validação e Bloqueio Concorrente de Estoque (SELECT FOR UPDATE)
+      // 2b. Agregar quantidades por variationId ordenadas lexicograficamente antes do SELECT FOR UPDATE (previne oversell por duplicidade e deadlocks)
+      const aggregatedItemsMap = new Map<string, number>();
+      for (const item of items) {
+        const requestedVarId = String(item.variationId || '').trim();
+        if (!requestedVarId) {
+          const err: any = new Error('variationId inválido.');
+          err.statusCode = 400;
+          err.name = 'ValidationError';
+          throw err;
+        }
+        aggregatedItemsMap.set(
+          requestedVarId,
+          (aggregatedItemsMap.get(requestedVarId) || 0) + item.quantity
+        );
+      }
+      const sortedAggregatedItems = Array.from(aggregatedItemsMap.entries()).sort(([a], [b]) =>
+        a.localeCompare(b)
+      );
+
       let calculatedGrossTotal = 0;
       let calculatedTotalCmv = 0;
+      let totalWeightGrams = 0;
       const orderItemsToCreate: any[] = [];
-      const stockUpdates: { stockId: string; newReserved: number; variationId: string; qty: number; currentPhysical: number }[] = [];
+      const stockUpdates: { stockId: string; variationId: string; qty: number; currentPhysical: number }[] = [];
 
-      for (const item of items) {
-        const qty = Number(item.quantity) || 1;
-        const requestedVarId = item.variationId;
-
+      for (const [requestedVarId, qty] of sortedAggregatedItems) {
         // Query com lock de linha para prevenir race conditions estritamente
         const stockRows: any[] = await tx.$queryRaw`
           SELECT id, "stockPhysical", "stockReservedOrder", "stockReservedPromo"
@@ -256,16 +329,21 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
           err.statusCode = 404;
           throw err;
         }
+        if (variation.deletedAt || variation.product.deletedAt) {
+          const err: any = new Error('Produto ou variação indisponível.');
+          err.statusCode = 404;
+          throw err;
+        }
 
-        const unitPrice = item.unitPrice ? Number(item.unitPrice) : Number(variation.priceOverride || variation.product.basePrice);
+        const unitPrice = Number(variation.priceOverride ?? variation.product.basePrice);
         const unitCost = Number(variation.costPriceOverride || variation.product.costPrice || 0);
 
         calculatedGrossTotal += unitPrice * qty;
         calculatedTotalCmv += unitCost * qty;
+        totalWeightGrams += Math.max(350, Number(variation.product.weightGrams || 350)) * qty;
 
         stockUpdates.push({
           stockId: stockRow.id,
-          newReserved: reservedOrder + qty,
           variationId: requestedVarId,
           qty,
           currentPhysical: physical,
@@ -279,21 +357,91 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
         });
       }
 
-      // Adicionar frete ao total
-      const shippingCost = Number(shipping?.cost || 0);
-      calculatedGrossTotal += shippingCost;
+      // Descontos são recalculados exclusivamente a partir do banco.
+      let appliedDiscount = 0;
+      if (couponCode) {
+        const coupon = await tx.coupon.findUnique({ where: { code: String(couponCode).trim().toUpperCase() } });
+        if (!coupon || !coupon.isActive) {
+          const err: any = new Error('Cupom inválido ou inativo.');
+          err.statusCode = 400;
+          throw err;
+        }
+        const now = new Date();
+        if (now < coupon.validFrom || now > coupon.validUntil) {
+          const err: any = new Error('Cupom expirado.');
+          err.statusCode = 400;
+          throw err;
+        }
+        const merchandiseSubtotal = calculatedGrossTotal;
+        if (merchandiseSubtotal < Number(coupon.minPurchase)) {
+          const err: any = new Error(`Este cupom exige compra mínima de R$ ${Number(coupon.minPurchase).toFixed(2)}.`);
+          err.statusCode = 400;
+          throw err;
+        }
+        if (coupon.usageLimit !== null && coupon.usedCount >= coupon.usageLimit) {
+          const err: any = new Error('Limite de usos do cupom excedido.');
+          err.statusCode = 409;
+          err.name = 'CouponLimitExceeded';
+          throw err;
+        }
+        let couponDiscount = coupon.type === 'PERCENTAGE'
+          ? (merchandiseSubtotal * Number(coupon.value)) / 100
+          : Number(coupon.value);
+        if (coupon.maxDiscount) couponDiscount = Math.min(couponDiscount, Number(coupon.maxDiscount));
+        appliedDiscount = Math.min(Math.round(couponDiscount * 100) / 100, merchandiseSubtotal);
+        const couponIncrement = await tx.coupon.updateMany({
+          where: {
+            id: coupon.id,
+            OR: [
+              { usageLimit: null },
+              { usedCount: { lt: coupon.usageLimit ?? 2147483647 } },
+            ],
+          },
+          data: { usedCount: { increment: 1 } },
+        });
+        if (couponIncrement.count !== 1) {
+          const err: any = new Error('Limite de usos do cupom excedido.');
+          err.statusCode = 409;
+          err.name = 'CouponLimitExceeded';
+          throw err;
+        }
+      }
 
-      // 2c. Atualizar estoque reservado (stockReservedOrder += qty)
+      // Frete e desconto PIX calculados no servidor.
+      const merchandiseSubtotal = calculatedGrossTotal - appliedDiscount;
+      if (String(paymentMethod).toUpperCase() === 'PIX') {
+        appliedDiscount = Math.round((appliedDiscount + merchandiseSubtotal * 0.05) * 100) / 100;
+      }
+      let shippingCost = 0;
+      if (addressId) {
+        const address = await tx.address.findUnique({ where: { id: String(addressId) } });
+        shippingCost = calculateShippingCost({
+          method: shipping?.method,
+          cep: address?.cep,
+          weightGrams: totalWeightGrams,
+          subtotal: merchandiseSubtotal,
+        });
+      } else {
+        shippingCost = calculateShippingCost({
+          method: shipping?.method,
+          cep: customer?.zipCode,
+          weightGrams: totalWeightGrams,
+          subtotal: merchandiseSubtotal,
+        });
+      }
+      calculatedGrossTotal = Math.max(0, merchandiseSubtotal - (String(paymentMethod).toUpperCase() === 'PIX' ? merchandiseSubtotal * 0.05 : 0)) + shippingCost;
+
+      // 2c. Atualizar estoque reservado de forma atômica (stockReservedOrder += qty)
       for (const update of stockUpdates) {
         await tx.warehouseStock.update({
           where: { id: update.stockId },
-          data: { stockReservedOrder: update.newReserved },
+          data: { stockReservedOrder: { increment: update.qty } },
         });
       }
 
       // 2d. Criar Pedido com formato SG-YYYYMMDD-XXX
       const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-      const randomSuffix = Math.floor(100 + Math.random() * 900);
+      const randomSuffix = crypto.randomBytes(3).toString('hex').toUpperCase();
       const orderNumber = `SG-${todayStr}-${randomSuffix}`;
       const platformFeeTotal = channelConfig
         ? calculatedGrossTotal * (Number(channelConfig.commissionPct) / 100) +
@@ -309,12 +457,16 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
           channel: MarketplaceChannel.APP_SAGAS,
           status: OrderStatus.PENDING_PAYMENT,
           customerId: customerRecord.id,
+          ...(req.user?.id && req.user.id !== 'internal-service' ? { userId: req.user.id } : {}),
           grossTotal: calculatedGrossTotal,
-          discountTotal: 0,
+          discountTotal: appliedDiscount,
           shippingCharged: shippingCost,
+          ...(addressId ? { addressId: String(addressId) } : {}),
           platformFeeTotal,
           netRevenue: calculatedGrossTotal - platformFeeTotal,
           couponCode: couponCode || null,
+          paymentMethod: String(paymentMethod).toUpperCase(),
+          paymentStatus: 'PENDING',
           items: {
             create: orderItemsToCreate,
           },
@@ -368,6 +520,21 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       };
     });
 
+    let transactionResult: Awaited<ReturnType<typeof createOrderTransaction>>;
+    for (let attempt = 0; ; attempt++) {
+      try {
+        transactionResult = await createOrderTransaction();
+        break;
+      } catch (error: any) {
+        const target = error?.meta?.target;
+        const orderNumberCollision = error?.code === 'P2002'
+          && (Array.isArray(target)
+            ? target.some((field: string) => field.toLowerCase().includes('ordernumber'))
+            : String(target || '').toLowerCase().includes('ordernumber'));
+        if (!orderNumberCollision || attempt >= 2) throw error;
+      }
+    }
+
     const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
     return res.status(201).json({
@@ -378,6 +545,7 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
       totalAmount: Number(transactionResult.order.grossTotal),
       estimatedMarginPct: transactionResult.estimatedMarginPct,
       expiresAt,
+      ...(!req.user?.id ? { guestOrderToken: signGuestOrderToken(transactionResult.order.id, transactionResult.order.orderNumber) } : {}),
       message: 'Pedido criado com sucesso e estoque reservado.',
     });
   } catch (error: any) {
@@ -396,7 +564,7 @@ router.post('/', async (req: Request, res: Response, next: NextFunction) => {
  * C3. POST /api/orders/expire-pending
  * Rotina para expirar pedidos PENDING_PAYMENT e liberar o estoque reservado
  */
-router.post('/expire-pending', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/expire-pending', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const maxAgeMinutes = Number(req.body?.maxAgeMinutes ?? req.query?.maxAgeMinutes ?? 30);
     const expiredOrders = await expirePendingOrders(maxAgeMinutes);
@@ -416,7 +584,7 @@ router.post('/expire-pending', async (req: Request, res: Response, next: NextFun
  * A2. POST /api/orders/:id/payment-confirmed
  * Confirmação de pagamento idempotente via Webhook com baixa definitiva de estoque
  */
-router.post('/:id/payment-confirmed', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/:id/payment-confirmed', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
     const { externalPaymentId, paidAt } = req.body;
@@ -473,21 +641,51 @@ router.post('/:id/payment-confirmed', async (req: Request, res: Response, next: 
       return res.status(500).json({ success: false, error: 'WarehouseError', message: 'Depósito não encontrado.' });
     }
 
-    // Transação de baixa definitiva
-    const updatedOrder = await prisma.$transaction(async (tx) => {
-      for (const item of order.items) {
+    // Transação de baixa definitiva com lock exclusivo na linha do pedido
+    const txResult = await prisma.$transaction(async (tx) => {
+      const lockedOrders: Array<{ id: string; status: OrderStatus }> = await tx.$queryRaw`
+        SELECT id, status FROM "Order" WHERE id = ${order!.id} FOR UPDATE
+      `;
+      const lockedStatus = lockedOrders?.[0]?.status;
+      if (!lockedStatus) {
+        const err: any = new Error(`Pedido ${id} não encontrado no ERP.`);
+        err.statusCode = 404;
+        err.name = 'NotFoundError';
+        throw err;
+      }
+
+      if (lockedStatus === OrderStatus.PAID) {
+        return { idempotent: true as const, order: order! };
+      }
+
+      if (lockedStatus !== OrderStatus.PENDING_PAYMENT) {
+        const err: any = new Error(
+          `Não é possível confirmar pagamento para pedido com status: ${lockedStatus}.`
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+
+      const qtyByVar = new Map<string, number>();
+      for (const item of order!.items || []) {
+        qtyByVar.set(item.variationId, (qtyByVar.get(item.variationId) || 0) + item.quantity);
+      }
+      const sortedEntries = Array.from(qtyByVar.entries()).sort(([a], [b]) => a.localeCompare(b));
+
+      for (const [variationId, totalQty] of sortedEntries) {
         // Bloquear linha de estoque
         const stockRows: any[] = await tx.$queryRaw`
           SELECT id, "stockPhysical", "stockReservedOrder"
           FROM "WarehouseStock"
-          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${item.variationId}
+          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
           FOR UPDATE
         `;
 
         if (stockRows && stockRows.length > 0) {
           const st = stockRows[0];
-          const newPhysical = Math.max(0, Number(st.stockPhysical) - item.quantity);
-          const newReserved = Math.max(0, Number(st.stockReservedOrder) - item.quantity);
+          const newPhysical = Math.max(0, Number(st.stockPhysical) - totalQty);
+          const newReserved = Math.max(0, Number(st.stockReservedOrder) - totalQty);
 
           await tx.warehouseStock.update({
             where: { id: st.id },
@@ -502,10 +700,10 @@ router.post('/:id/payment-confirmed', async (req: Request, res: Response, next: 
             data: {
               warehouseStockId: st.id,
               type: StockMovementType.SALE_OUT,
-              quantity: -item.quantity,
+              quantity: -totalQty,
               balanceAfter: newPhysical,
-              referenceDocument: order.id,
-              notes: `Baixa definitiva por venda confirmada (Pedido: ${order.orderNumber}, Pagamento: ${externalPaymentId || 'Aprovado'})`,
+              referenceDocument: order!.id,
+              notes: `Baixa definitiva por venda confirmada (Pedido: ${order!.orderNumber}, Pagamento: ${externalPaymentId || 'Aprovado'})`,
             },
           });
         }
@@ -513,19 +711,21 @@ router.post('/:id/payment-confirmed', async (req: Request, res: Response, next: 
 
       // Atualizar status do pedido para PAID
       const updated = await tx.order.update({
-        where: { id },
+        where: { id: order!.id },
         data: {
           status: OrderStatus.PAID,
+          paidAt: paidAt ? new Date(paidAt) : new Date(),
+          paymentStatus: 'APPROVED',
           updatedAt: paidAt ? new Date(paidAt) : new Date(),
         },
       });
 
       // Atualizar estatísticas do cliente (LTV, contagem de pedidos)
       await tx.customer.update({
-        where: { id: order.customerId },
+        where: { id: order!.customerId },
         data: {
           ordersCount: { increment: 1 },
-          ltvTotal: { increment: order.grossTotal },
+          ltvTotal: { increment: order!.grossTotal },
           lastPurchaseAt: new Date(),
         },
       });
@@ -533,9 +733,9 @@ router.post('/:id/payment-confirmed', async (req: Request, res: Response, next: 
       // Auditoria
       await tx.auditLog.create({
         data: {
-          tenantId: order.tenantId,
+          tenantId: order!.tenantId,
           entityName: 'Order',
-          entityId: order.id,
+          entityId: order!.id,
           action: 'PAYMENT_CONFIRMED',
           beforeState: { status: OrderStatus.PENDING_PAYMENT },
           afterState: { status: OrderStatus.PAID, externalPaymentId },
@@ -544,9 +744,21 @@ router.post('/:id/payment-confirmed', async (req: Request, res: Response, next: 
         },
       });
 
-      return updated;
+      return { idempotent: false as const, order: updated };
     });
 
+    if (txResult.idempotent) {
+      return res.status(200).json({
+        success: true,
+        idempotent: true,
+        orderId: txResult.order.id,
+        orderNumber: txResult.order.orderNumber,
+        status: OrderStatus.PAID,
+        message: 'Pagamento já havia sido confirmado anteriormente.',
+      });
+    }
+
+    const updatedOrder = txResult.order;
     console.log(`[POST /api/orders/${id}/payment-confirmed] Sucesso! Pedido ${order.orderNumber} marcado como PAID.`);
 
     return res.status(200).json({
@@ -556,7 +768,21 @@ router.post('/:id/payment-confirmed', async (req: Request, res: Response, next: 
       status: updatedOrder.status,
       message: 'Pagamento confirmado com sucesso e estoque baixado definitivamente.',
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.statusCode === 400 || error?.name === 'InvalidStatusError') {
+      return res.status(400).json({
+        success: false,
+        error: 'InvalidStatusError',
+        message: error.message || 'Status inválido para confirmação de pagamento.',
+      });
+    }
+    if (error?.statusCode === 404 || error?.name === 'NotFoundError') {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: error.message || 'Pedido não encontrado.',
+      });
+    }
     next(error);
   }
 });
@@ -565,25 +791,44 @@ router.post('/:id/payment-confirmed', async (req: Request, res: Response, next: 
  * A3. POST /api/orders/:id/cancel
  * Cancelamento com liberação de estoque reservado
  */
-router.post('/:id/cancel', async (req: Request, res: Response, next: NextFunction) => {
+router.post('/:id/cancel', optionalAuth, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
     const { reason = 'Cancelado pelo cliente ou expirado' } = req.body;
 
     let order = await prisma.order.findUnique({
       where: { id },
-      include: { items: true },
+      include: { items: true, customer: true },
     });
 
     if (!order) {
       order = await prisma.order.findFirst({
         where: { orderNumber: id },
-        include: { items: true },
+        include: { items: true, customer: true },
       });
     }
 
     if (!order) {
       return res.status(404).json({ success: false, error: 'NotFoundError', message: `Pedido ${id} não encontrado.` });
+    }
+
+    const guest = verifyGuestOrderToken(req);
+    const isAdmin = req.user?.role === 'ADMIN' || req.user?.role === 'SUPER_ADMIN';
+    const isOwner = Boolean(
+      req.user?.id &&
+      (order.userId
+        ? order.userId === req.user.id
+        : order.customer.email?.toLowerCase() === req.user.email.toLowerCase())
+    );
+    const isGuestOwner = Boolean(
+      guest && (guest.orderId === order.id || guest.orderNumber === order.orderNumber)
+    );
+    if (!isAdmin && !isOwner && !isGuestOwner) {
+      return res.status(req.user?.id ? 403 : 401).json({
+        success: false,
+        error: 'Forbidden',
+        message: 'Você não pode acessar este pedido.',
+      });
     }
 
     if (order.status === OrderStatus.CANCELLED) {
@@ -610,19 +855,49 @@ router.post('/:id/cancel', async (req: Request, res: Response, next: NextFunctio
       return res.status(500).json({ success: false, error: 'WarehouseError', message: 'Depósito não encontrado.' });
     }
 
-    // Transação de liberação de estoque
-    const cancelledOrder = await prisma.$transaction(async (tx) => {
-      for (const item of order.items) {
+    // Transação de liberação de estoque com lock exclusivo na linha do pedido
+    const txCancel = await prisma.$transaction(async (tx) => {
+      const lockedOrders: Array<{ id: string; status: OrderStatus }> = await tx.$queryRaw`
+        SELECT id, status FROM "Order" WHERE id = ${order!.id} FOR UPDATE
+      `;
+      const lockedStatus = lockedOrders?.[0]?.status;
+      if (!lockedStatus) {
+        const err: any = new Error(`Pedido ${id} não encontrado.`);
+        err.statusCode = 404;
+        err.name = 'NotFoundError';
+        throw err;
+      }
+
+      if (lockedStatus === OrderStatus.CANCELLED) {
+        return { idempotent: true as const, order: order! };
+      }
+
+      if (lockedStatus !== OrderStatus.PENDING_PAYMENT) {
+        const err: any = new Error(
+          `Não é possível cancelar pedido com status: ${lockedStatus}. Apenas PENDING_PAYMENT pode ser cancelado diretamente.`
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+
+      const qtyByVar = new Map<string, number>();
+      for (const item of order!.items || []) {
+        qtyByVar.set(item.variationId, (qtyByVar.get(item.variationId) || 0) + item.quantity);
+      }
+      const sortedEntries = Array.from(qtyByVar.entries()).sort(([a], [b]) => a.localeCompare(b));
+
+      for (const [variationId, totalQty] of sortedEntries) {
         const stockRows: any[] = await tx.$queryRaw`
           SELECT id, "stockPhysical", "stockReservedOrder"
           FROM "WarehouseStock"
-          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${item.variationId}
+          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
           FOR UPDATE
         `;
 
         if (stockRows && stockRows.length > 0) {
           const st = stockRows[0];
-          const newReserved = Math.max(0, Number(st.stockReservedOrder) - item.quantity);
+          const newReserved = Math.max(0, Number(st.stockReservedOrder) - totalQty);
 
           await tx.warehouseStock.update({
             where: { id: st.id },
@@ -634,34 +909,46 @@ router.post('/:id/cancel', async (req: Request, res: Response, next: NextFunctio
             data: {
               warehouseStockId: st.id,
               type: StockMovementType.RESERVE_RELEASE,
-              quantity: item.quantity,
+              quantity: totalQty,
               balanceAfter: Number(st.stockPhysical),
-              referenceDocument: order.id,
-              notes: `Liberação de estoque reservado por cancelamento (Pedido: ${order.orderNumber}, Motivo: ${reason})`,
+              referenceDocument: order!.id,
+              notes: `Liberação de estoque reservado por cancelamento (Pedido: ${order!.orderNumber}, Motivo: ${reason})`,
             },
           });
         }
       }
 
       const updated = await tx.order.update({
-        where: { id },
-        data: { status: OrderStatus.CANCELLED },
+        where: { id: order!.id },
+        data: { status: OrderStatus.CANCELLED, cancelledAt: new Date(), paymentStatus: 'CANCELLED' },
       });
 
       await tx.auditLog.create({
         data: {
-          tenantId: order.tenantId,
+          tenantId: order!.tenantId,
           entityName: 'Order',
-          entityId: order.id,
+          entityId: order!.id,
           action: 'CANCELLED',
           beforeState: { status: OrderStatus.PENDING_PAYMENT },
           afterState: { status: OrderStatus.CANCELLED, reason },
         },
       });
 
-      return updated;
+      return { idempotent: false as const, order: updated };
     });
 
+    if (txCancel.idempotent) {
+      return res.status(200).json({
+        success: true,
+        idempotent: true,
+        orderId: txCancel.order.id,
+        orderNumber: txCancel.order.orderNumber,
+        status: OrderStatus.CANCELLED,
+        message: 'Pedido já se encontra cancelado.',
+      });
+    }
+
+    const cancelledOrder = txCancel.order;
     return res.status(200).json({
       success: true,
       orderId: cancelledOrder.id,
@@ -669,7 +956,21 @@ router.post('/:id/cancel', async (req: Request, res: Response, next: NextFunctio
       status: cancelledOrder.status,
       message: 'Pedido cancelado e estoque reservado liberado com sucesso.',
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.statusCode === 400 || error?.name === 'InvalidStatusError') {
+      return res.status(400).json({
+        success: false,
+        error: 'InvalidStatusError',
+        message: error.message || 'Status inválido para cancelamento.',
+      });
+    }
+    if (error?.statusCode === 404 || error?.name === 'NotFoundError') {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: error.message || 'Pedido não encontrado.',
+      });
+    }
     next(error);
   }
 });
@@ -678,34 +979,77 @@ router.post('/:id/cancel', async (req: Request, res: Response, next: NextFunctio
  * A4. GET /api/orders
  * Listagem de pedidos com filtros (status, channel, customerId, firebaseUid, since)
  */
-router.get('/', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/', requireAuth, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const { status, channel, customerId, firebaseUid, since, limit = '50', offset = '0' } = req.query;
+    const validStatuses = Object.values(OrderStatus) as string[];
+    const validChannels = Object.values(MarketplaceChannel) as string[];
+
+    const parsedLimit = Number(limit);
+    const safeLimit = Number.isFinite(parsedLimit)
+      ? Math.min(200, Math.max(1, Math.trunc(parsedLimit)))
+      : 50;
+    const parsedOffset = Number(offset);
+    const safeOffset = Number.isFinite(parsedOffset)
+      ? Math.max(0, Math.trunc(parsedOffset))
+      : 0;
 
     const where: any = {};
 
     if (status && typeof status === 'string') {
+      if (!validStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          error: 'ValidationError',
+          message: `Status de pedido inválido: ${status}.`,
+        });
+      }
       where.status = status as OrderStatus;
     }
 
     if (channel && typeof channel === 'string') {
+      if (!validChannels.includes(channel)) {
+        return res.status(400).json({
+          success: false,
+          error: 'ValidationError',
+          message: `Canal inválido: ${channel}.`,
+        });
+      }
       where.channel = channel as MarketplaceChannel;
     }
 
     if (since && typeof since === 'string') {
-      where.createdAt = { gte: new Date(since) };
+      const sinceDate = new Date(since);
+      if (Number.isNaN(sinceDate.getTime())) {
+        return res.status(400).json({
+          success: false,
+          error: 'ValidationError',
+          message: 'Parâmetro "since" deve ser uma data ISO válida.',
+        });
+      }
+      where.createdAt = { gte: sinceDate };
     }
 
-    if (customerId && typeof customerId === 'string') {
-      where.customerId = customerId;
-    }
-
-    if (firebaseUid && typeof firebaseUid === 'string') {
-      const cpfHash = generateCustomerHash(firebaseUid);
-      const cust = await prisma.customer.findFirst({ where: { cpfHash } });
-      if (cust) {
+    const isAdmin = req.user?.role === 'ADMIN' || req.user?.role === 'SUPER_ADMIN';
+    if (isAdmin) {
+      if (customerId && typeof customerId === 'string') where.customerId = customerId;
+      if (firebaseUid && typeof firebaseUid === 'string') {
+        const cpfHash = generateCustomerHash(firebaseUid);
+        const cust = await prisma.customer.findFirst({ where: { cpfHash } });
+        if (!cust) {
+          return res.status(200).json({
+            success: true,
+            count: 0,
+            data: [],
+          });
+        }
         where.customerId = cust.id;
       }
+    } else {
+      where.OR = [
+        { userId: req.user?.id },
+        { AND: [{ userId: null }, { customer: { email: req.user?.email } }] },
+      ];
     }
 
     const orders = await prisma.order.findMany({
@@ -733,8 +1077,8 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
         },
       },
       orderBy: { createdAt: 'desc' },
-      take: Number(limit),
-      skip: Number(offset),
+      take: safeLimit,
+      skip: safeOffset,
     });
 
     const formatted = orders.map(o => ({
@@ -744,29 +1088,27 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
       channel: o.channel,
       status: o.status,
       trackingCode: o.trackingCode || o.packages?.[0]?.trackingCode || null,
+      customerId: o.customerId || o.customer.id,
       customerName: o.customer.fullName,
       customerEmail: o.customer.email,
       customerPhone: o.customer.phone,
       address: o.address,
       total: Number(o.grossTotal),
       grossTotal: Number(o.grossTotal),
-      netRevenue: Number(o.netRevenue),
-      platformFeeTotal: Number(o.platformFeeTotal),
       shipping: Number(o.shippingCharged),
       createdAt: o.createdAt.toISOString(),
       updatedAt: o.updatedAt.toISOString(),
-      items: o.items.map(it => ({
+      items: (o.items || []).map(it => ({
         id: it.id,
-        productId: it.variation.product.id,
+        productId: it.variation?.product?.id || '',
         variationId: it.variationId,
-        name: it.variation.product.title,
-        sku: it.variation.sku,
-        size: it.variation.size,
-        color: it.variation.color,
-        image: it.variation.product.coverImageUrl,
+        name: it.variation?.product?.title || 'Produto removido',
+        sku: it.variation?.sku || '',
+        size: it.variation?.size || 'Único',
+        color: it.variation?.color || 'Padrão',
+        image: it.variation?.product?.coverImageUrl || '',
         quantity: it.quantity,
-        unitPrice: Number(it.unitPrice),
-        unitCostCmv: Number(it.unitCostCmv),
+        unitPrice: Number(it.unitPrice || 0),
       })),
     }));
 
@@ -784,7 +1126,7 @@ router.get('/', async (req: Request, res: Response, next: NextFunction) => {
  * A5. GET /api/orders/:id
  * Detalhes completos do pedido
  */
-router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
+router.get('/:id', optionalAuth, async (req: AuthRequest, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
 
@@ -824,6 +1166,25 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
       return res.status(404).json({ success: false, error: 'NotFoundError', message: `Pedido ${id} não encontrado.` });
     }
 
+    const guest = verifyGuestOrderToken(req);
+    const isAdmin = req.user?.role === 'ADMIN' || req.user?.role === 'SUPER_ADMIN';
+    const isOwner = Boolean(
+      req.user?.id &&
+      (order.userId
+        ? order.userId === req.user.id
+        : order.customer.email?.toLowerCase() === req.user.email.toLowerCase())
+    );
+    const isGuestOwner = Boolean(
+      guest && (guest.orderId === order.id || guest.orderNumber === order.orderNumber)
+    );
+    if (!isAdmin && !isOwner && !isGuestOwner) {
+      return res.status(req.user?.id ? 403 : 401).json({
+        success: false,
+        error: 'Forbidden',
+        message: 'Você não pode acessar este pedido.',
+      });
+    }
+
     return res.status(200).json({
       success: true,
       data: {
@@ -840,22 +1201,19 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
         },
         grossTotal: Number(order.grossTotal),
         shippingCharged: Number(order.shippingCharged),
-        platformFeeTotal: Number(order.platformFeeTotal),
-        netRevenue: Number(order.netRevenue),
         couponCode: order.couponCode,
         createdAt: order.createdAt.toISOString(),
         updatedAt: order.updatedAt.toISOString(),
-        items: order.items.map(it => ({
+        items: (order.items || []).map(it => ({
           id: it.id,
           variationId: it.variationId,
-          name: it.variation.product.title,
-          sku: it.variation.sku,
-          size: it.variation.size,
-          color: it.variation.color,
-          image: it.variation.product.coverImageUrl,
+          name: it.variation?.product?.title || 'Produto removido',
+          sku: it.variation?.sku || '',
+          size: it.variation?.size || 'Único',
+          color: it.variation?.color || 'Padrão',
+          image: it.variation?.product?.coverImageUrl || '',
           quantity: it.quantity,
-          unitPrice: Number(it.unitPrice),
-          unitCostCmv: Number(it.unitCostCmv),
+          unitPrice: Number(it.unitPrice || 0),
         })),
         packages: order.packages,
       },
@@ -869,42 +1227,115 @@ router.get('/:id', async (req: Request, res: Response, next: NextFunction) => {
  * A6. PUT /api/orders/:id/status
  * Atualização direta de status operacional do pedido
  */
-router.put('/:id/status', async (req: Request, res: Response, next: NextFunction) => {
+router.put('/:id/status', requireAdmin, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
     const { status, trackingCode } = req.body;
+    const validStatuses = Object.values(OrderStatus) as string[];
 
-    let order = await prisma.order.findUnique({ where: { id } });
+    if (status !== undefined && (typeof status !== 'string' || !validStatuses.includes(status))) {
+      return res.status(400).json({
+        success: false,
+        error: 'ValidationError',
+        message: 'Status de pedido inválido.',
+      });
+    }
+
+    let order = await prisma.order.findUnique({ where: { id }, include: { items: true } });
     if (!order) {
-      order = await prisma.order.findFirst({ where: { orderNumber: id } });
+      order = await prisma.order.findFirst({ where: { orderNumber: id }, include: { items: true } });
     }
 
     if (!order) {
       return res.status(404).json({ success: false, error: 'NotFoundError', message: `Pedido ${id} não encontrado.` });
     }
 
-    const previousStatus = order.status;
-    const updated = await prisma.order.update({
-      where: { id: order.id },
-      data: {
-        ...(status ? { status: status as OrderStatus } : {}),
-        ...(trackingCode ? { trackingCode } : {}),
-        ...(status === 'SHIPPED' ? { shippedAt: new Date() } : {}),
-        ...(status === 'DELIVERED' ? { deliveredAt: new Date() } : {}),
-        ...(status === 'CANCELLED' ? { cancelledAt: new Date() } : {}),
-        updatedAt: new Date(),
-      },
-    });
+    const updated = await prisma.$transaction(async (tx) => {
+      const lockedOrders: Array<{ id: string; status: OrderStatus }> = await tx.$queryRaw`
+        SELECT id, status FROM "Order" WHERE id = ${order!.id} FOR UPDATE
+      `;
+      if (!lockedOrders || lockedOrders.length === 0) {
+        const err: any = new Error(`Pedido ${id} não encontrado.`);
+        err.statusCode = 404;
+        err.name = 'NotFoundError';
+        throw err;
+      }
 
-    await prisma.auditLog.create({
-      data: {
-        tenantId: order.tenantId,
-        entityName: 'Order',
-        entityId: order.id,
-        action: 'STATUS_UPDATED',
-        beforeState: { status: previousStatus },
-        afterState: { status: updated.status, trackingCode },
-      },
+      const previousStatus = lockedOrders[0].status;
+      const nextStatus = (status as OrderStatus) || previousStatus;
+
+      // Bloqueia transições que pulam a lógica de reserva/baixa de estoque ou reabrem estados terminais
+      if (
+        (previousStatus === OrderStatus.CANCELLED || previousStatus === OrderStatus.RETURNED) &&
+        nextStatus !== previousStatus
+      ) {
+        const err: any = new Error(
+          `Não é permitido alterar o status de um pedido ${previousStatus} para ${nextStatus}.`
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+
+      if (
+        nextStatus === OrderStatus.PENDING_PAYMENT &&
+        previousStatus !== OrderStatus.PENDING_PAYMENT
+      ) {
+        const err: any = new Error(
+          `Não é permitido retornar um pedido ${previousStatus} para PENDING_PAYMENT.`
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+
+      if (
+        previousStatus === OrderStatus.PENDING_PAYMENT &&
+        nextStatus !== OrderStatus.PENDING_PAYMENT
+      ) {
+        const err: any = new Error(
+          'Transições a partir de PENDING_PAYMENT exigem confirmação de pagamento (/payment-confirmed), cancelamento (/cancel) ou /api/admin/orders/:id/status para garantir baixa/liberação atômica de estoque.'
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+
+      if (
+        nextStatus === OrderStatus.CANCELLED &&
+        previousStatus !== OrderStatus.CANCELLED
+      ) {
+        const err: any = new Error(
+          'Cancelamento de pedido exige o endpoint /cancel ou /api/admin/orders/:id/status.'
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+
+      const saved = await tx.order.update({
+        where: { id: order!.id },
+        data: {
+          ...(status ? { status: nextStatus } : {}),
+          ...(trackingCode !== undefined ? { trackingCode } : {}),
+          ...(nextStatus === OrderStatus.SHIPPED && !order!.shippedAt ? { shippedAt: new Date() } : {}),
+          ...(nextStatus === OrderStatus.DELIVERED && !order!.deliveredAt ? { deliveredAt: new Date() } : {}),
+          updatedAt: new Date(),
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          tenantId: order!.tenantId,
+          entityName: 'Order',
+          entityId: order!.id,
+          action: 'STATUS_UPDATED',
+          beforeState: { status: previousStatus },
+          afterState: { status: saved.status, trackingCode },
+        },
+      });
+
+      return saved;
     });
 
     return res.status(200).json({
@@ -912,7 +1343,21 @@ router.put('/:id/status', async (req: Request, res: Response, next: NextFunction
       message: `Status atualizado para ${updated.status}`,
       data: updated,
     });
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.statusCode === 400 || error?.name === 'InvalidStatusError') {
+      return res.status(400).json({
+        success: false,
+        error: 'InvalidStatusError',
+        message: error.message || 'Transição de status inválida.',
+      });
+    }
+    if (error?.statusCode === 404 || error?.name === 'NotFoundError') {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: error.message || 'Pedido não encontrado.',
+      });
+    }
     next(error);
   }
 });

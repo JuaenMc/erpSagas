@@ -137,17 +137,18 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
   };
 
   const handleConfirmPublishFromModal = (
-    channels: MarketplaceChannel[],
-    markups: Record<MarketplaceChannel, number>
+    configs: Record<MarketplaceChannel, { enabled: boolean; markupPercent: number }>
   ) => {
     const count = selectedProductIdsForPublish.length;
     setProducts((prev) =>
       prev.map((prod) => {
         if (!selectedProductIdsForPublish.includes(prod.id)) return prod;
 
-        const updatedListings = { ...prod.channelListings };
-        channels.forEach((ch) => {
-          const markup = markups[ch] ?? 0;
+        const updatedListings = { ...(prod.channelListings || ({} as Product['channelListings'])) };
+        (Object.keys(configs) as MarketplaceChannel[]).forEach((ch) => {
+          const config = configs[ch];
+          if (!config?.enabled) return;
+          const markup = config.markupPercent ?? 0;
           const calculatedPrice =
             Math.round(prod.basePrice * (1 + markup / 100) * 100) / 100;
 
@@ -171,19 +172,21 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
       })
     );
 
-    const newLogs: IntegrationLog[] = channels.map((ch, idx) => ({
+    const enabledChannels = (Object.keys(configs) as MarketplaceChannel[])
+      .filter(ch => configs[ch]?.enabled);
+    const newLogs: IntegrationLog[] = enabledChannels.map((ch, idx) => ({
       id: `log-pub-${Date.now()}-${idx}`,
       timestamp: new Date().toISOString(),
       channel: ch,
       action: 'PRODUCT_PUBLISH',
       status: 'SUCCESS',
-      message: `${count} produtos publicados/sincronizados em ${ch} com markup de +${markups[ch]}%`,
+      message: `${count} produtos publicados/sincronizados em ${ch} com markup de +${configs[ch].markupPercent}%`,
     }));
 
     setLogs((prev) => [...newLogs, ...prev]);
     setIsChannelModalOpen(false);
     showToast(
-      `Publicação multicanal concluída: ${count} produtos sincronizados em ${channels.length} plataformas!`
+      `Publicação multicanal concluída: ${count} produtos sincronizados em ${enabledChannels.length} plataformas!`
     );
   };
 
@@ -270,32 +273,58 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
       {/* PAINEL DO SIMULADOR DE LUCRO POR CANAL (M10 - P2) */}
       {showProfitSimulator && selectedProduct && (
         <ChannelProfitTable
-          product={selectedProduct}
-          onApplySuggestedPrices={(productId, prices) => {
+          productId={selectedProduct.id}
+          cmv={selectedProduct.costPrice || 0}
+          basePrice={selectedProduct.basePrice || 0}
+          variations={selectedProduct.variations}
+          onApplyChannelPrices={(prices) => {
             setProducts((prev) =>
-              prev.map((p) =>
-                p.id === productId
-                  ? {
-                      ...p,
-                      basePrice: prices.APP_SAGAS || p.basePrice,
-                      channelListings: {
-                        APP_SAGAS: {
-                          ...p.channelListings.APP_SAGAS,
-                          channelPrice: prices.APP_SAGAS,
-                        },
-                        SHOPEE: { ...p.channelListings.SHOPEE, channelPrice: prices.SHOPEE },
-                        MERCADO_LIVRE: {
-                          ...p.channelListings.MERCADO_LIVRE,
-                          channelPrice: prices.MERCADO_LIVRE,
-                        },
-                        TIKTOK_SHOP: {
-                          ...p.channelListings.TIKTOK_SHOP,
-                          channelPrice: prices.TIKTOK_SHOP,
-                        },
-                      },
-                    }
-                  : p
-              )
+              prev.map((p) => {
+                if (p.id !== selectedProduct.id) return p;
+                const listings = p.channelListings || ({} as Product['channelListings']);
+                return {
+                  ...p,
+                  basePrice: prices.APP_SAGAS || p.basePrice,
+                  channelListings: {
+                    APP_SAGAS: {
+                      ...(listings.APP_SAGAS || {
+                        id: `lst-app-${p.id}`,
+                        channel: 'APP_SAGAS',
+                        markupPercent: 0,
+                        status: 'PUBLISHED',
+                      }),
+                      channelPrice: prices.APP_SAGAS,
+                    },
+                    SHOPEE: {
+                      ...(listings.SHOPEE || {
+                        id: `lst-shp-${p.id}`,
+                        channel: 'SHOPEE',
+                        markupPercent: 0,
+                        status: 'PUBLISHED',
+                      }),
+                      channelPrice: prices.SHOPEE,
+                    },
+                    MERCADO_LIVRE: {
+                      ...(listings.MERCADO_LIVRE || {
+                        id: `lst-ml-${p.id}`,
+                        channel: 'MERCADO_LIVRE',
+                        markupPercent: 0,
+                        status: 'PUBLISHED',
+                      }),
+                      channelPrice: prices.MERCADO_LIVRE,
+                    },
+                    TIKTOK_SHOP: {
+                      ...(listings.TIKTOK_SHOP || {
+                        id: `lst-tt-${p.id}`,
+                        channel: 'TIKTOK_SHOP',
+                        markupPercent: 0,
+                        status: 'DRAFT',
+                      }),
+                      channelPrice: prices.TIKTOK_SHOP,
+                    },
+                  },
+                };
+              })
             );
           }}
         />
@@ -357,7 +386,7 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
               {products.map((prod) => {
                 const isSelectedForPublish = selectedProductIdsForPublish.includes(prod.id);
                 const isCurrentDetails = selectedProduct?.id === prod.id;
-                const totalStock = prod.variations.reduce((acc, v) => acc + v.stockReal, 0);
+                const totalStock = (prod.variations || []).reduce((acc, v) => acc + Number(v.stockReal || 0), 0);
                 const isProdActive = prod.isActive !== false;
                 const minusKey = `${prod.id}-main--1`;
                 const plusKey = `${prod.id}-main-1`;
@@ -410,7 +439,7 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
                           )}
                         </div>
                         <span className="font-extrabold text-stone-900 text-sm shrink-0">
-                          R$ {prod.basePrice.toFixed(2)}
+                          R$ {Number(prod.basePrice || 0).toFixed(2)}
                         </span>
                       </div>
 
@@ -425,7 +454,7 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
                           </span>
                           <span>•</span>
                           <span className="text-stone-600">
-                            Custo: <strong>R$ {prod.costPrice.toFixed(2)}</strong>
+                            Custo: <strong>R$ {Number(prod.costPrice || 0).toFixed(2)}</strong>
                           </span>
                         </div>
 
@@ -583,7 +612,10 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
                     Sem imagem
                   </div>
                 )}
-                {selectedProduct.secondaryImages?.map((img, idx) => (
+                {(Array.isArray(selectedProduct.secondaryImages)
+                  ? selectedProduct.secondaryImages
+                  : []
+                ).map((img, idx) => (
                   <div key={idx} className="relative group">
                     <img
                       src={img}
@@ -604,7 +636,7 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
                 Grade de Variações (Ajuste Rápido no Banco Neon):
               </label>
               <div className="space-y-2 max-h-60 overflow-y-auto">
-                {selectedProduct.variations.map((v) => {
+                {(selectedProduct.variations || []).map((v) => {
                   const minusVarKey = `${selectedProduct.id}-${v.id}--1`;
                   const plusVarKey = `${selectedProduct.id}-${v.id}-1`;
                   return (
@@ -659,21 +691,21 @@ export const ProductPublisher: React.FC<ProductPublisherProps> = ({
               <div className="p-2.5 rounded-lg border border-rose-200 bg-rose-50/40 space-y-1">
                 <div className="flex justify-between font-bold text-rose-950">
                   <span>App sagas.moda (Preço Base):</span>
-                  <span>R$ {selectedProduct.basePrice.toFixed(2)}</span>
+                  <span>R$ {Number(selectedProduct.basePrice || 0).toFixed(2)}</span>
                 </div>
               </div>
 
               <div className="p-2.5 rounded-lg border border-orange-200 bg-orange-50/40 space-y-1">
                 <div className="flex justify-between font-bold text-orange-950">
                   <span>Shopee (+12% markup):</span>
-                  <span>R$ {(selectedProduct.basePrice * 1.12).toFixed(2)}</span>
+                  <span>R$ {(Number(selectedProduct.basePrice || 0) * 1.12).toFixed(2)}</span>
                 </div>
               </div>
 
               <div className="p-2.5 rounded-lg border border-amber-200 bg-amber-50/40 space-y-1">
                 <div className="flex justify-between font-bold text-amber-950">
                   <span>Mercado Livre (+15% markup):</span>
-                  <span>R$ {(selectedProduct.basePrice * 1.15).toFixed(2)}</span>
+                  <span>R$ {(Number(selectedProduct.basePrice || 0) * 1.15).toFixed(2)}</span>
                 </div>
               </div>
             </div>

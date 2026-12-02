@@ -36,7 +36,7 @@ export const ChannelSelectorModal: React.FC<ChannelSelectorModalProps> = ({
   if (!isOpen) return null;
 
   const sampleProduct = selectedProducts[0];
-  const basePrice = sampleProduct?.basePrice || 49.9;
+  const basePrice = sampleProduct?.basePrice ?? 0;
 
   const handleToggleChannel = (ch: MarketplaceChannel) => {
     setChannels(prev => ({
@@ -224,13 +224,13 @@ export const ChannelSelectorModal: React.FC<ChannelSelectorModalProps> = ({
                     <div className="flex justify-between">
                       <span className="text-stone-500">Grade Sincronizada:</span>
                       <strong className="text-stone-800">
-                        {sampleProduct.variations.map(v => v.size).join(', ')}
+                        {(sampleProduct?.variations || []).map(v => v.size).join(', ') || '—'}
                       </strong>
                     </div>
                     <div className="flex justify-between">
                       <span className="text-stone-500">Estoque Inicial Total:</span>
                       <strong className="text-stone-800">
-                        {sampleProduct.variations.reduce((acc, v) => acc + v.stockReal, 0)} unidades
+                        {(sampleProduct?.variations || []).reduce((acc, v) => acc + Number(v.stockReal || 0), 0)} unidades
                       </strong>
                     </div>
                     <div className="flex justify-between">

@@ -17,6 +17,7 @@ export const GradeEditor: React.FC<GradeEditorProps> = ({
   variations,
   onChange,
 }) => {
+  const safeVariations = Array.isArray(variations) ? variations : [];
   const [colorsInput, setColorsInput] = useState<string>('Floral Branco, Rosa Salmão');
   const [sizesInput, setSizesInput] = useState<string>('2, 4, 6, 8');
   const [quickStock, setQuickStock] = useState<number>(15);
@@ -66,18 +67,18 @@ export const GradeEditor: React.FC<GradeEditorProps> = ({
     field: keyof ProductVariation,
     value: any
   ) => {
-    const updated = [...variations];
+    const updated = [...safeVariations];
     updated[index] = { ...updated[index], [field]: value };
     onChange(updated);
   };
 
   const handleRemoveVariation = (index: number) => {
-    onChange(variations.filter((_, i) => i !== index));
+    onChange(safeVariations.filter((_, i) => i !== index));
   };
 
   const handleApplyBasePriceToAll = () => {
     onChange(
-      variations.map(v => ({
+      safeVariations.map(v => ({
         ...v,
         price: basePrice,
         costPrice: costPrice,
@@ -87,7 +88,7 @@ export const GradeEditor: React.FC<GradeEditorProps> = ({
 
   const handleApplyQuickStockToAll = () => {
     onChange(
-      variations.map(v => ({
+      safeVariations.map(v => ({
         ...v,
         stockReal: quickStock,
       }))
@@ -160,10 +161,10 @@ export const GradeEditor: React.FC<GradeEditorProps> = ({
       </div>
 
       {/* Ações em Lote para a Grade */}
-      {variations.length > 0 && (
+      {safeVariations.length > 0 && (
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-bold text-stone-800">
-            {variations.length} variações geradas na grade:
+            {safeVariations.length} variações geradas na grade:
           </span>
           <div className="flex gap-2">
             <button
@@ -171,7 +172,7 @@ export const GradeEditor: React.FC<GradeEditorProps> = ({
               onClick={handleApplyBasePriceToAll}
               className="px-2.5 py-1 rounded bg-stone-100 hover:bg-stone-200 text-stone-700 font-semibold border border-stone-200"
             >
-              Aplicar R$ {basePrice.toFixed(2)} a Todas
+              Aplicar R$ {Number(basePrice || 0).toFixed(2)} a Todas
             </button>
             <button
               type="button"
@@ -199,8 +200,15 @@ export const GradeEditor: React.FC<GradeEditorProps> = ({
             </tr>
           </thead>
           <tbody className="divide-y divide-stone-200 bg-white">
-            {variations.map((v, idx) => (
-              <tr key={v.id} className="hover:bg-stone-50">
+            {safeVariations.length === 0 ? (
+              <tr>
+                <td colSpan={7} className="p-6 text-center text-stone-400">
+                  Nenhuma variação na grade. Use o gerador acima para criar variações.
+                </td>
+              </tr>
+            ) : (
+              safeVariations.map((v, idx) => (
+              <tr key={v.id || v.sku || idx} className="hover:bg-stone-50">
                 <td className="p-2 font-medium text-stone-900">{v.color}</td>
                 <td className="p-2">
                   <span className="font-bold px-2 py-0.5 rounded bg-stone-100 text-stone-800">
@@ -253,7 +261,8 @@ export const GradeEditor: React.FC<GradeEditorProps> = ({
                   </button>
                 </td>
               </tr>
-            ))}
+            ))
+            )}
           </tbody>
         </table>
       </div>
