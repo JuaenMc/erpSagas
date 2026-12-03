@@ -2,18 +2,18 @@ import React, { useState, useEffect } from 'react';
 import {
   Printer,
   Package,
-  QrCode,
   CheckCircle2,
   Copy,
   Truck,
   Filter,
-  ShieldCheck,
-  FileCheck,
   Save,
   Loader2,
+  AlertTriangle,
+  CreditCard,
 } from 'lucide-react';
 import { Order, DeliveryStatus } from '../types';
 import { generateZpl10x15, ThermalLabelData } from '../logic/combo-engine';
+import { ThermalLabel100x150 } from './ThermalLabel100x150';
 import apiClient from '../services/apiClient';
 
 interface LogisticsHubProps {
@@ -34,6 +34,21 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
   const [trackingInput, setTrackingInput] = useState<string>('');
   const [savingOrderId, setSavingOrderId] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
+  const [printQueue, setPrintQueue] = useState<Order[]>([]);
+
+  const getOrderBackendStatus = (order: Order): string =>
+    order.backendStatus ||
+    (order.status === 'PROCESSING'
+      ? 'PAID'
+      : order.status === 'LABEL_GENERATED'
+      ? 'PACKED'
+      : order.status);
+
+  const isOrderPaidForDispatch = (order: Order): boolean => {
+    const st = getOrderBackendStatus(order);
+    if (st === 'CANCELLED' || st === 'PENDING_PAYMENT') return false;
+    return true;
+  };
 
   useEffect(() => {
     if (orders.length === 0) {
@@ -82,19 +97,21 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
     return true;
   });
 
-  const pendingOrders = filteredOrders.filter((o) => !o.labelPrinted);
+  const pendingOrders = filteredOrders.filter((o) => !o.labelPrinted && isOrderPaidForDispatch(o));
+  const printableFilteredOrders = filteredOrders.filter((o) => isOrderPaidForDispatch(o));
 
   const handleSelectAll = (checked: boolean) => {
     if (checked) {
-      setSelectedOrderIds(filteredOrders.map((o) => o.id));
+      setSelectedOrderIds(printableFilteredOrders.map((o) => o.id));
     } else {
       setSelectedOrderIds([]);
     }
   };
 
-  const handleToggleSelectOrder = (id: string) => {
+  const handleToggleSelectOrder = (order: Order) => {
+    if (!isOrderPaidForDispatch(order)) return;
     setSelectedOrderIds((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+      prev.includes(order.id) ? prev.filter((x) => x !== order.id) : [...prev, order.id]
     );
   };
 
@@ -109,7 +126,9 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
       const finalTracking =
         newTrackingCode !== undefined
           ? newTrackingCode.trim()
-          : trackingInput.trim() || order.trackingCode || order.trackingNumber;
+          : (selectedOrder?.id === order.id ? trackingInput.trim() : '') ||
+            order.trackingCode ||
+            order.trackingNumber;
 
       await apiClient.put(`/api/admin/orders/${order.id}/status`, {
         status: newBackendStatus,
@@ -126,12 +145,20 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
       let deliveryStatus: DeliveryStatus = 'PENDENTE';
       if (newBackendStatus === 'SHIPPED') deliveryStatus = 'EM_TRANSITO';
       else if (newBackendStatus === 'DELIVERED') deliveryStatus = 'ENTREGUE';
-      else if (newBackendStatus === 'PAID') deliveryStatus = 'POSTADO';
+      else if (newBackendStatus === 'PAID' || newBackendStatus === 'PACKED') deliveryStatus = 'POSTADO';
 
       const updatedOrder: Order = {
         ...order,
         status: erpStatus,
         backendStatus: newBackendStatus as any,
+        paymentStatus:
+          newBackendStatus === 'PAID'
+            ? 'APPROVED'
+            : newBackendStatus === 'CANCELLED'
+            ? order.paymentStatus === 'APPROVED'
+              ? 'REFUNDED'
+              : 'CANCELLED'
+            : order.paymentStatus,
         trackingCode: finalTracking,
         trackingNumber: finalTracking || order.trackingNumber,
         deliveryStatus,
@@ -178,35 +205,62 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
   };
 
   const handlePrintSingle = async (order: Order) => {
-    await handleUpdateOrderStatusAndTracking(order, 'SHIPPED', order.trackingCode || order.trackingNumber);
-    window.print();
+    if (!isOrderPaidForDispatch(order)) {
+      setOrderNotice(
+        'Aguardando confirmação de pagamento. Confirme o pagamento (Pago) antes de imprimir etiqueta ou expedir.'
+      );
+      setTimeout(() => setOrderNotice(null), 4000);
+      return;
+    }
+
+    const currentSt = getOrderBackendStatus(order);
+    if (['PAID', 'PICKING', 'CHECKED'].includes(currentSt)) {
+      await handleUpdateOrderStatusAndTracking(order, 'PACKED', order.trackingCode || order.trackingNumber);
+    }
+
+    setPrintQueue([order]);
+    setTimeout(() => {
+      window.print();
+    }, 100);
   };
 
-  const handleBatchPrint = () => {
-    const targetOrders =
+  const handleBatchPrint = async () => {
+    const rawTargets =
       selectedOrderIds.length > 0
         ? orders.filter((o) => selectedOrderIds.includes(o.id))
         : pendingOrders;
+    const targetOrders = rawTargets.filter((o) => isOrderPaidForDispatch(o));
+
+    if (targetOrders.length === 0) {
+      setBatchFeedback('Nenhum pedido pago disponível para emissão de etiqueta.');
+      return;
+    }
 
     setBatchFeedback(
-      `Transmitindo e gerando ${targetOrders.length} etiquetas 10x15cm + DANFE Resumido...`
+      `Gerando lote de ${targetOrders.length} etiqueta(s) térmicas 100x150mm + DANFE Simplificado...`
     );
-    setTimeout(async () => {
-      for (const ord of targetOrders) {
+
+    for (const ord of targetOrders) {
+      const st = getOrderBackendStatus(ord);
+      if (['PAID', 'PICKING', 'CHECKED'].includes(st)) {
         await handleUpdateOrderStatusAndTracking(
           ord,
-          'SHIPPED',
+          'PACKED',
           ord.trackingCode || ord.trackingNumber
         );
       }
-      setBatchFeedback(
-        `Lote de ${targetOrders.length} etiquetas com DANFE Resumido gerado com sucesso!`
-      );
-      setTimeout(() => {
-        setBatchFeedback(null);
-        setIsBatchModalOpen(false);
-      }, 2000);
-    }, 800);
+    }
+
+    setPrintQueue(targetOrders);
+    setBatchFeedback(
+      `Lote de ${targetOrders.length} etiqueta(s) pronto! Abrindo impressão térmica 100x150mm...`
+    );
+
+    setTimeout(() => {
+      window.print();
+      setBatchFeedback(null);
+      setIsBatchModalOpen(false);
+    }, 200);
   };
 
   const getLabelData = (order: Order): ThermalLabelData => {
@@ -262,14 +316,14 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
           <div className="flex items-center gap-2 flex-wrap">
             <button
               onClick={() => setIsBatchModalOpen(true)}
-              disabled={filteredOrders.length === 0}
+              disabled={printableFilteredOrders.length === 0}
               className="flex items-center gap-2 px-5 py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs shadow-md transition-all shrink-0 cursor-pointer disabled:opacity-40"
             >
               <Printer className="w-4 h-4" />
               <span>
                 {selectedOrderIds.length > 0
                   ? `Imprimir Selecionados (${selectedOrderIds.length})`
-                  : `Imprimir Todos do Filtro (${pendingOrders.length})`}
+                  : `Imprimir Pagos do Filtro (${pendingOrders.length})`}
               </span>
             </button>
           </div>
@@ -373,14 +427,15 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
               <input
                 type="checkbox"
                 checked={
-                  selectedOrderIds.length === filteredOrders.length &&
-                  filteredOrders.length > 0
+                  selectedOrderIds.length === printableFilteredOrders.length &&
+                  printableFilteredOrders.length > 0
                 }
+                disabled={printableFilteredOrders.length === 0}
                 onChange={(e) => handleSelectAll(e.target.checked)}
-                className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500"
+                className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 disabled:opacity-40"
               />
               <span className="text-xs font-bold text-stone-800">
-                Selecionar Todos ({selectedOrderIds.length}/{filteredOrders.length})
+                Selecionar Pagos ({selectedOrderIds.length}/{printableFilteredOrders.length})
               </span>
             </div>
           </div>
@@ -400,9 +455,12 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
               {filteredOrders.map((order) => {
                 const isSelected = selectedOrder?.id === order.id;
                 const isChecked = selectedOrderIds.includes(order.id);
-                const currentStatus =
-                  order.backendStatus ||
-                  (order.status === 'PROCESSING' ? 'PAID' : order.status);
+                const currentStatus = getOrderBackendStatus(order);
+                const canDispatch = isOrderPaidForDispatch(order);
+                const paymentMethodLabel = (order.paymentMethod || 'PIX').toUpperCase();
+                const paymentStatusLabel = (
+                  order.paymentStatus || (currentStatus === 'PENDING_PAYMENT' ? 'PENDING' : 'APPROVED')
+                ).toUpperCase();
 
                 return (
                   <div
@@ -416,8 +474,10 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                     <input
                       type="checkbox"
                       checked={isChecked}
-                      onChange={() => handleToggleSelectOrder(order.id)}
-                      className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 mt-1 cursor-pointer"
+                      disabled={!canDispatch}
+                      title={!canDispatch ? 'Aguardando confirmação de pagamento' : 'Incluir no lote'}
+                      onChange={() => handleToggleSelectOrder(order)}
+                      className="w-4 h-4 rounded text-indigo-600 focus:ring-indigo-500 mt-1 cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                     />
 
                     <div
@@ -447,9 +507,9 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                               className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full border ${
                                 currentStatus === 'DELIVERED'
                                   ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
-                                  : currentStatus === 'SHIPPED'
+                                  : currentStatus === 'SHIPPED' || currentStatus === 'OUT_FOR_DELIVERY'
                                   ? 'bg-blue-100 text-blue-800 border-blue-300'
-                                  : currentStatus === 'PAID'
+                                  : currentStatus === 'PAID' || currentStatus === 'PACKED'
                                   ? 'bg-indigo-100 text-indigo-800 border-indigo-300'
                                   : currentStatus === 'CANCELLED'
                                   ? 'bg-rose-100 text-rose-800 border-rose-300'
@@ -457,6 +517,18 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                               }`}
                             >
                               {getStatusLabelPt(currentStatus)}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                                paymentStatusLabel === 'APPROVED'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : paymentStatusLabel === 'CANCELLED' || paymentStatusLabel === 'REJECTED'
+                                  ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                  : 'bg-amber-50 text-amber-800 border-amber-200'
+                              }`}
+                            >
+                              <CreditCard className="w-3 h-3" />
+                              {paymentMethodLabel} • {paymentStatusLabel}
                             </span>
                           </div>
 
@@ -467,11 +539,22 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                             {order.shippingAddress?.city || ''} - {order.shippingAddress?.state || ''} • CEP{' '}
                             {order.shippingAddress?.zipCode || ''}
                           </p>
+                          {!canDispatch && (
+                            <p className="text-[11px] font-bold text-amber-700 flex items-center gap-1 mt-1">
+                              <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                              <span>Aguardando confirmação de pagamento</span>
+                            </p>
+                          )}
                         </div>
 
                         <div className="text-right shrink-0">
                           <span className="font-black text-stone-900 text-sm block">
                             R$ {Number(order.total || 0).toFixed(2)}
+                          </span>
+                          <span className="text-[10px] text-stone-500 block">
+                            Sub R$ {Number(order.subtotal || 0).toFixed(2)} • Desc -R${' '}
+                            {Number(order.discount || 0).toFixed(2)} • Frete R${' '}
+                            {Number(order.shippingFee || 0).toFixed(2)}
                           </span>
                           <span className="text-[10px] font-mono text-stone-500 block mt-0.5">
                             Rastreio: {order.trackingCode || order.trackingNumber || 'Sem código'}
@@ -479,32 +562,45 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                         </div>
                       </div>
 
+                      {/* Detalhes dos itens do pedido */}
+                      <div className="mt-2 space-y-1 text-[11px] text-stone-600 bg-stone-50 rounded-lg p-2 border border-stone-100">
+                        {(Array.isArray(order.items) ? order.items : []).map((it, idx) => (
+                          <div key={it.id || idx} className="flex items-center justify-between gap-2">
+                            <span className="truncate">
+                              <strong>{it.quantity}x</strong> {it.productName}{' '}
+                              <span className="text-stone-500">
+                                (Tam {it.size} • {it.color})
+                              </span>
+                            </span>
+                            <span className="font-mono text-[10px] text-stone-500 shrink-0">
+                              SKU: {it.sku || '-'}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+
                       {/* Botões Rápidos de Mudança de Status (Ciclo Fechado Tarefa 4) */}
                       <div
-                        className="mt-3 pt-2.5 border-t border-stone-100 flex flex-wrap items-center justify-between gap-2 text-xs"
+                        className="mt-3 pt-2.5 border-t border-stone-100 flex flex-wrap items-center justify-end gap-1 text-xs"
                         onClick={(e) => e.stopPropagation()}
                       >
-                        <span className="truncate max-w-xs text-[11px] text-stone-600">
-                          {(Array.isArray(order.items) ? order.items : [])
-                            .map((i) => `${i.quantity}x ${i.productName} (${i.size})`)
-                            .join(', ')}
-                        </span>
-
-                        <div className="flex items-center gap-1 flex-wrap">
-                          {(
-                            [
-                              { id: 'PENDING_PAYMENT', label: 'Pendente' },
-                              { id: 'PAID', label: 'Pago' },
-                              { id: 'SHIPPED', label: 'Enviado' },
-                              { id: 'DELIVERED', label: 'Entregue' },
-                            ] as const
-                          ).map((st) => (
+                        {(
+                          [
+                            { id: 'PENDING_PAYMENT', label: 'Pendente', requiresPaid: false },
+                            { id: 'PAID', label: 'Pago', requiresPaid: false },
+                            { id: 'SHIPPED', label: 'Enviado', requiresPaid: true },
+                            { id: 'DELIVERED', label: 'Entregue', requiresPaid: true },
+                          ] as const
+                        ).map((st) => {
+                          const blockedUnpaid = st.requiresPaid && !canDispatch;
+                          return (
                             <button
                               key={st.id}
                               type="button"
-                              disabled={savingOrderId === order.id}
+                              disabled={savingOrderId === order.id || blockedUnpaid}
+                              title={blockedUnpaid ? 'Aguardando confirmação de pagamento' : undefined}
                               onClick={() => handleUpdateOrderStatusAndTracking(order, st.id)}
-                              className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer ${
+                              className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
                                 currentStatus === st.id
                                   ? 'bg-stone-900 text-white border-stone-900'
                                   : 'bg-stone-50 text-stone-600 border-stone-200 hover:bg-stone-100'
@@ -512,8 +608,8 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                             >
                               {st.label}
                             </button>
-                          ))}
-                        </div>
+                          );
+                        })}
                       </div>
                     </div>
                   </div>
@@ -626,95 +722,8 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                 </div>
 
                 {!isZplView ? (
-                  <div className="mt-3 p-3 bg-stone-50 rounded-xl border border-stone-300 flex justify-center">
-                    <div className="w-[325px] bg-white border-2 border-stone-900 rounded-sm shadow-md p-3 text-stone-900 font-sans select-none text-[10px] space-y-1.5 leading-tight">
-                      <div className="border-b-2 border-stone-900 pb-1 flex items-center justify-between">
-                        <div>
-                          <span className="font-black text-sm tracking-tight block">
-                            SAGAS.MODA
-                          </span>
-                          <span className="text-[8px] font-bold text-stone-600">
-                            LOGÍSTICA OMNICHANNEL & SEFAZ A1
-                          </span>
-                        </div>
-                        <div className="text-right">
-                          <span className="font-black text-[10px] bg-stone-900 text-white px-1.5 py-0.5 rounded">
-                            {(selectedOrder.carrierService || '').replace('_', ' ')}
-                          </span>
-                          <span className="block text-[8px] text-stone-500 mt-0.5 font-bold">
-                            {selectedOrder.channel}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="text-center py-0.5">
-                        <span className="font-mono font-bold text-[11px] tracking-wider">
-                          {selectedOrder.trackingCode || selectedOrder.trackingNumber}
-                        </span>
-                      </div>
-
-                      <div className="border-t-2 border-stone-900 pt-1 space-y-0.5">
-                        <div className="flex items-start justify-between">
-                          <div>
-                            <span className="text-[8px] font-bold text-stone-500 block">
-                              DESTINATÁRIO:
-                            </span>
-                            <span className="font-black text-xs uppercase block">
-                              {selectedOrder.customerName}
-                            </span>
-                            <span className="text-[9px] text-stone-700">
-                              CPF/CNPJ: {selectedOrder.customerDoc}
-                            </span>
-                          </div>
-                          <div className="w-11 h-11 border border-stone-400 p-0.5 bg-stone-100 flex items-center justify-center shrink-0">
-                            <QrCode className="w-9 h-9 text-stone-900" />
-                          </div>
-                        </div>
-
-                        <p className="text-[9px] font-semibold text-stone-800">
-                          {selectedOrder.shippingAddress?.street || ''},{' '}
-                          {selectedOrder.shippingAddress?.number || ''}
-                        </p>
-                        <p className="text-[10px] font-black text-stone-900">
-                          CIDADE: {selectedOrder.shippingAddress?.city || ''} -{' '}
-                          {selectedOrder.shippingAddress?.state || ''}
-                        </p>
-                        <p className="text-[11px] font-black text-stone-900 font-mono">
-                          CEP: {selectedOrder.shippingAddress?.zipCode || ''}
-                        </p>
-                      </div>
-
-                      <div className="border-t-2 border-stone-900 pt-1 bg-stone-50/70 p-1 rounded-xs space-y-0.5">
-                        <div className="flex items-center justify-between font-bold text-[9px] text-stone-900">
-                          <span className="flex items-center gap-1">
-                            <FileCheck className="w-3 h-3 text-emerald-700" />
-                            DANFE SIMPLIFICADO (NF-e)
-                          </span>
-                          <span>
-                            SÉRIE 1 • Nº{' '}
-                            {selectedOrder.invoice?.numeroNfe ||
-                              selectedOrder.orderNumber.replace('PED-', '')}
-                          </span>
-                        </div>
-                      </div>
-
-                      <div className="border-t border-stone-300 pt-1 text-[8px]">
-                        <div className="flex justify-between font-bold">
-                          <span>ITENS DECLARADOS:</span>
-                          <span>VALOR TOTAL: R$ {selectedOrder.total.toFixed(2)}</span>
-                        </div>
-                        <div className="space-y-0.5 text-stone-700 font-mono mt-0.5">
-                          {(selectedOrder.items || []).map((it, idx) => (
-                            <div key={idx} className="flex justify-between">
-                              <span className="truncate max-w-[210px]">
-                                {it.quantity}x {it.sku}
-                              </span>
-                              <span>R$ {it.finalUnitPrice.toFixed(2)}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    </div>
+                  <div className="mt-3 p-3 bg-stone-50 rounded-xl border border-stone-300 flex justify-center overflow-x-auto">
+                    <ThermalLabel100x150 order={selectedOrder} preview />
                   </div>
                 ) : (
                   <div className="mt-3 relative">
@@ -732,17 +741,28 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                 )}
               </div>
 
+              {!isOrderPaidForDispatch(selectedOrder) && (
+                <div className="p-3 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 text-xs font-bold flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                  <span>
+                    Aguardando confirmação de pagamento. Confirme como Pago antes de imprimir a etiqueta ou expedir.
+                  </span>
+                </div>
+              )}
+
               <div className="pt-3 border-t border-stone-200 flex items-center gap-2">
                 <button
                   onClick={() => handlePrintSingle(selectedOrder)}
-                  className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer"
+                  disabled={!isOrderPaidForDispatch(selectedOrder)}
+                  className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Printer className="w-4 h-4" />
                   <span>Imprimir Etiqueta 10x15 + DANFE</span>
                 </button>
                 <button
                   onClick={handleCopyZpl}
-                  className="px-3 py-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer"
+                  disabled={!isOrderPaidForDispatch(selectedOrder)}
+                  className="px-3 py-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                 >
                   <Copy className="w-4 h-4" />
                   <span>ZPL</span>
@@ -772,7 +792,7 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
 
             <div className="space-y-3 text-xs text-stone-600">
               <p>
-                Os pedidos selecionados serão atualizados para <strong>Enviado (SHIPPED)</strong> no banco Neon e o lote de etiquetas 100x150mm será emitido.
+                Apenas pedidos com <strong>pagamento confirmado</strong> serão incluídos. Os pedidos ainda em separação/pago serão atualizados para <strong>Etiqueta Gerada (PACKED)</strong> no banco Neon e o lote de etiquetas térmicas 100x150mm será enviado para impressão.
               </p>
 
               {batchFeedback && (
@@ -793,7 +813,7 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
               </button>
               <button
                 type="button"
-                onClick={handleBatchPrint}
+                onClick={() => void handleBatchPrint()}
                 className="px-5 py-2.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold shadow-md transition-colors flex items-center gap-2 cursor-pointer"
               >
                 <Printer className="w-4 h-4" />
@@ -803,6 +823,13 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
           </div>
         </div>
       )}
+
+      {/* Container exclusivo de impressão térmica 100x150mm */}
+      <div id="thermal-print-root">
+        {(printQueue.length > 0 ? printQueue : selectedOrder ? [selectedOrder] : []).map((ord) => (
+          <ThermalLabel100x150 key={ord.id} order={ord} />
+        ))}
+      </div>
     </div>
   );
 };

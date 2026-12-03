@@ -206,42 +206,60 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
       take: safeLimit,
     });
 
-    const formatted = orders.map((o) => ({
-      id: o.id,
-      orderNumber: o.orderNumber,
-      channel: o.channel,
-      status: o.status,
-      paymentMethod: o.paymentMethod || 'PIX',
-      paymentStatus: o.paymentStatus || (o.status === 'PENDING_PAYMENT' ? 'PENDING' : 'APPROVED'),
-      trackingCode: o.trackingCode || o.packages?.[0]?.trackingCode || null,
-      grossTotal: Number(o.grossTotal),
-      discountTotal: Number(o.discountTotal),
-      shippingCharged: Number(o.shippingCharged),
-      netRevenue: Number(o.netRevenue),
-      createdAt: o.createdAt.toISOString(),
-      paidAt: o.paidAt ? o.paidAt.toISOString() : null,
-      shippedAt: o.shippedAt ? o.shippedAt.toISOString() : null,
-      deliveredAt: o.deliveredAt ? o.deliveredAt.toISOString() : null,
-      customer: {
-        id: o.customer.id,
-        fullName: o.customer.fullName,
-        email: o.customer.email,
-        phone: o.customer.phone,
-      },
-      address: o.address,
-      items: (o.items || []).map((it) => ({
-        id: it.id,
-        variationId: it.variationId,
-        sku: it.variation?.sku || '',
-        size: it.variation?.size || 'Único',
-        color: it.variation?.color || 'Padrão',
-        quantity: it.quantity,
-        unitPrice: Number(it.unitPrice || 0),
-        unitCostCmv: Number(it.unitCostCmv || 0),
-        productTitle: it.variation?.product?.title || 'Produto removido',
-        productImage: it.variation?.product?.coverImageUrl || '',
-      })),
-    }));
+    const formatted = orders.map((o) => {
+      const itemsSubtotal = Math.round(
+        (o.items || []).reduce(
+          (sum, it) => sum + Number(it.unitPrice || 0) * Number(it.quantity || 1),
+          0
+        ) * 100
+      ) / 100;
+
+      return {
+        id: o.id,
+        orderNumber: o.orderNumber,
+        externalOrderId: o.externalOrderId || null,
+        channel: o.channel,
+        status: o.status,
+        paymentMethod: o.paymentMethod || 'PIX',
+        paymentStatus: o.paymentStatus || (o.status === 'PENDING_PAYMENT' ? 'PENDING' : 'APPROVED'),
+        trackingCode: o.trackingCode || o.packages?.[0]?.trackingCode || null,
+        subtotal: itemsSubtotal,
+        grossTotal: Number(o.grossTotal),
+        discountTotal: Number(o.discountTotal),
+        shippingCharged: Number(o.shippingCharged),
+        netRevenue: Number(o.netRevenue),
+        couponCode: o.couponCode || null,
+        nfeKey44: o.nfeKey44 || null,
+        nfeNumber: o.nfeNumber || null,
+        nfeSeries: o.nfeSeries || null,
+        nfeProtocol: o.nfeProtocol || null,
+        labelPrintedAt: o.labelPrintedAt ? o.labelPrintedAt.toISOString() : null,
+        createdAt: o.createdAt.toISOString(),
+        paidAt: o.paidAt ? o.paidAt.toISOString() : null,
+        shippedAt: o.shippedAt ? o.shippedAt.toISOString() : null,
+        deliveredAt: o.deliveredAt ? o.deliveredAt.toISOString() : null,
+        customer: {
+          id: o.customer.id,
+          fullName: o.customer.fullName,
+          email: o.customer.email,
+          phone: o.customer.phone,
+        },
+        address: o.address,
+        packages: o.packages || [],
+        items: (o.items || []).map((it) => ({
+          id: it.id,
+          variationId: it.variationId,
+          sku: it.variation?.sku || '',
+          size: it.variation?.size || 'Único',
+          color: it.variation?.color || 'Padrão',
+          quantity: it.quantity,
+          unitPrice: Number(it.unitPrice || 0),
+          unitCostCmv: Number(it.unitCostCmv || 0),
+          productTitle: it.variation?.product?.title || 'Produto removido',
+          productImage: it.variation?.product?.coverImageUrl || '',
+        })),
+      };
+    });
 
     return res.status(200).json({
       success: true,
@@ -304,10 +322,24 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
       OrderStatus.DELIVERED,
     ];
 
+    const expeditionStatuses: OrderStatus[] = [
+      OrderStatus.PICKING,
+      OrderStatus.CHECKED,
+      OrderStatus.PACKED,
+      OrderStatus.SHIPPED,
+      OrderStatus.OUT_FOR_DELIVERY,
+      OrderStatus.DELIVERED,
+    ];
+
     const updated = await prisma.$transaction(async (tx) => {
       // Lock exclusivo na linha do pedido para prevenir race conditions em transições concorrentes
-      const lockedOrders: Array<{ id: string; status: OrderStatus }> = await tx.$queryRaw`
-        SELECT id, status FROM "Order" WHERE id = ${existing!.id} FOR UPDATE
+      const lockedOrders: Array<{
+        id: string;
+        status: OrderStatus;
+        paidAt?: Date | null;
+        paymentStatus?: string | null;
+      }> = await tx.$queryRaw`
+        SELECT id, status, "paidAt", "paymentStatus" FROM "Order" WHERE id = ${existing!.id} FOR UPDATE
       `;
       if (!lockedOrders || lockedOrders.length === 0) {
         const err: any = new Error('Pedido não encontrado.');
@@ -317,7 +349,25 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
       }
 
       const prevStatus = lockedOrders[0].status;
+      const lockedPaidAt = lockedOrders[0].paidAt !== undefined ? lockedOrders[0].paidAt : existing!.paidAt;
+      const lockedPaymentStatus =
+        lockedOrders[0].paymentStatus !== undefined ? lockedOrders[0].paymentStatus : existing!.paymentStatus;
       const nextStatus = (status as OrderStatus) || prevStatus;
+
+      // Bloqueio 409: não permitir separar, imprimir etiqueta ou expedir sem pagamento confirmado
+      const isUnpaidPending =
+        prevStatus === OrderStatus.PENDING_PAYMENT &&
+        !lockedPaidAt &&
+        lockedPaymentStatus !== 'APPROVED';
+
+      if (isUnpaidPending && expeditionStatuses.includes(nextStatus)) {
+        const err: any = new Error(
+          'Pagamento não confirmado. Confirme o pagamento (PAID) antes de separar, imprimir etiqueta ou expedir o pedido.'
+        );
+        err.statusCode = 409;
+        err.name = 'PaymentRequiredError';
+        throw err;
+      }
 
       // Impor transições de estado válidas
       if (
@@ -391,6 +441,70 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
             });
           }
         }
+
+        await tx.customer.update({
+          where: { id: existing!.customerId },
+          data: {
+            ordersCount: { increment: 1 },
+            ltvTotal: { increment: existing!.grossTotal },
+            lastPurchaseAt: new Date(),
+          },
+        });
+      }
+
+      // Se mudou para CANCELLED a partir de status já pago/expedido, estorna estoque físico e LTV do cliente
+      const paidStatuses: OrderStatus[] = [
+        OrderStatus.PAID,
+        OrderStatus.PICKING,
+        OrderStatus.CHECKED,
+        OrderStatus.PACKED,
+        OrderStatus.SHIPPED,
+        OrderStatus.OUT_FOR_DELIVERY,
+        OrderStatus.DELIVERED,
+      ];
+      const wasAlreadyPaid = paidStatuses.includes(prevStatus);
+
+      if (wasAlreadyPaid && nextStatus === OrderStatus.CANCELLED && warehouse) {
+        for (const [variationId, totalQty] of sortedVariationEntries) {
+          const stockRows: any[] = await tx.$queryRaw`
+            SELECT id, "stockPhysical", "stockReservedOrder"
+            FROM "WarehouseStock"
+            WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
+            FOR UPDATE
+          `;
+          const stockRow = stockRows?.[0];
+          if (stockRow) {
+            const newPhysical = Number(stockRow.stockPhysical) + totalQty;
+            await tx.warehouseStock.update({
+              where: { id: stockRow.id },
+              data: { stockPhysical: newPhysical },
+            });
+            await tx.stockMovement.create({
+              data: {
+                warehouseStockId: stockRow.id,
+                type: StockMovementType.RETURN_IN_QA,
+                quantity: totalQty,
+                balanceAfter: newPhysical,
+                referenceDocument: existing!.id,
+                notes: `Estorno automático de estoque por cancelamento/reembolso de pedido pago (${existing!.orderNumber})`,
+              },
+            });
+          }
+        }
+
+        const currentCustomer = await tx.customer.findUnique({
+          where: { id: existing!.customerId },
+          select: { ordersCount: true, ltvTotal: true },
+        });
+        if (currentCustomer) {
+          await tx.customer.update({
+            where: { id: existing!.customerId },
+            data: {
+              ordersCount: Math.max(0, Number(currentCustomer.ordersCount || 0) - 1),
+              ltvTotal: Math.max(0, Number(currentCustomer.ltvTotal || 0) - Number(existing!.grossTotal || 0)),
+            },
+          });
+        }
       }
 
       // Se mudou para CANCELLED a partir de PENDING_PAYMENT, libera reserva com lock FOR UPDATE
@@ -436,13 +550,15 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
       if (nextStatus === OrderStatus.PAID && !existing!.paidAt) {
         updateData.paidAt = new Date();
         updateData.paymentStatus = 'APPROVED';
+      } else if (nextStatus === OrderStatus.PACKED) {
+        updateData.labelPrintedAt = new Date();
       } else if (nextStatus === OrderStatus.SHIPPED && !existing!.shippedAt) {
         updateData.shippedAt = new Date();
       } else if (nextStatus === OrderStatus.DELIVERED && !existing!.deliveredAt) {
         updateData.deliveredAt = new Date();
       } else if (nextStatus === OrderStatus.CANCELLED && !existing!.cancelledAt) {
         updateData.cancelledAt = new Date();
-        updateData.paymentStatus = 'CANCELLED';
+        updateData.paymentStatus = wasAlreadyPaid ? 'REFUNDED' : 'CANCELLED';
       }
 
       const ord = await tx.order.update({
@@ -461,12 +577,25 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
             : 'POSTED';
 
         if (existing!.packages && existing!.packages.length > 0) {
+          const prevEvents = Array.isArray(existing!.packages[0].eventsJson)
+            ? (existing!.packages[0].eventsJson as any[])
+            : [];
+          const nextEvents = [
+            {
+              timestamp: new Date().toISOString(),
+              location: 'CD Principal SAGAS - São Paulo/SP',
+              description: `Status atualizado para ${nextStatus} (${resolvedTracking})`,
+              notifiedCustomer: false,
+            },
+            ...prevEvents,
+          ];
           await tx.shipmentPackage.update({
             where: { id: existing!.packages[0].id },
             data: {
               trackingCode: resolvedTracking,
               carrierName,
               currentStatus: pkgStatus,
+              eventsJson: nextEvents,
               ...(nextStatus === OrderStatus.DELIVERED ? { deliveredAt: new Date() } : {}),
             },
           });
@@ -483,7 +612,7 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
                   timestamp: new Date().toISOString(),
                   location: 'CD Principal SAGAS - São Paulo/SP',
                   description: `Status atualizado para ${nextStatus} (${resolvedTracking})`,
-                  notifiedCustomer: true,
+                  notifiedCustomer: false,
                 },
               ],
             },
@@ -520,11 +649,21 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
         status: updated.status,
         trackingCode: updated.trackingCode,
         paidAt: updated.paidAt,
+        labelPrintedAt: updated.labelPrintedAt,
         shippedAt: updated.shippedAt,
         deliveredAt: updated.deliveredAt,
       },
     });
   } catch (error: any) {
+    if (error?.statusCode === 409 || error?.name === 'PaymentRequiredError') {
+      return res.status(409).json({
+        success: false,
+        error: 'PaymentRequiredError',
+        message:
+          error.message ||
+          'Pagamento não confirmado. Confirme o pagamento (PAID) antes de separar, imprimir etiqueta ou expedir o pedido.',
+      });
+    }
     if (error?.statusCode === 400 || error?.name === 'InvalidStatusError') {
       return res.status(400).json({
         success: false,

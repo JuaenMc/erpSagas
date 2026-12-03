@@ -138,17 +138,25 @@ router.post('/webhook', async (req: Request, res: Response) => {
     const client = getClient();
     if (!client) return res.status(401).json({ success: false, error: 'InvalidWebhook', message: 'Gateway não configurado.' });
     const paymentData = await new Payment(client).get({ id: String(paymentId) });
-    if (paymentData.status !== 'approved' || paymentData.currency_id !== 'BRL') return res.status(200).send('OK');
+    if (paymentData.currency_id && paymentData.currency_id !== 'BRL') return res.status(200).send('OK');
 
     const order = await prisma.order.findFirst({
       where: { OR: [{ id: String(paymentData.external_reference) }, { orderNumber: String(paymentData.external_reference) }] },
       include: { items: true },
     });
     if (!order) return res.status(200).send('OK');
-    if (Math.abs(Number(paymentData.transaction_amount) - Number(order.grossTotal)) > 0.01) {
-      return res.status(401).json({ success: false, error: 'InvalidAmount', message: 'Valor do pagamento diverge do pedido.' });
+
+    const mpStatus = String(paymentData.status || '').toLowerCase();
+    if (mpStatus === 'approved') {
+      if (Math.abs(Number(paymentData.transaction_amount) - Number(order.grossTotal)) > 0.01) {
+        return res.status(401).json({ success: false, error: 'InvalidAmount', message: 'Valor do pagamento diverge do pedido.' });
+      }
+      await processApprovedPayment(order.id, String(paymentId));
+    } else if (mpStatus === 'rejected' || mpStatus === 'cancelled') {
+      await processRejectedPayment(order.id, String(paymentId), mpStatus === 'rejected' ? 'REJECTED' : 'CANCELLED');
+    } else if (mpStatus === 'refunded' || mpStatus === 'charged_back') {
+      await processRefundedPayment(order.id, String(paymentId));
     }
-    await processApprovedPayment(order.id, String(paymentId));
     return res.status(200).send('OK');
   } catch {
     return res.status(200).send('OK');
@@ -157,6 +165,7 @@ router.post('/webhook', async (req: Request, res: Response) => {
 
 async function processApprovedPayment(orderId: string, externalPaymentId: string) {
   await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
     const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
     if (!order || order.status !== OrderStatus.PENDING_PAYMENT) return;
     const warehouse = await tx.warehouse.findFirst({ where: { code: 'CD-SP-01' } }) || await tx.warehouse.findFirst();
@@ -191,6 +200,151 @@ async function processApprovedPayment(orderId: string, externalPaymentId: string
     await tx.order.update({
       where: { id: order.id },
       data: { status: OrderStatus.PAID, paymentStatus: 'APPROVED', paymentId: externalPaymentId, paidAt: new Date() },
+    });
+    await tx.customer.update({
+      where: { id: order.customerId },
+      data: {
+        ordersCount: { increment: 1 },
+        ltvTotal: { increment: order.grossTotal },
+        lastPurchaseAt: new Date(),
+      },
+    });
+    await tx.auditLog.create({
+      data: {
+        tenantId: order.tenantId,
+        entityName: 'Order',
+        entityId: order.id,
+        action: 'PAYMENT_WEBHOOK_APPROVED',
+        beforeState: { status: OrderStatus.PENDING_PAYMENT },
+        afterState: { status: OrderStatus.PAID, paymentStatus: 'APPROVED', externalPaymentId },
+      },
+    });
+  });
+}
+
+async function processRejectedPayment(orderId: string, externalPaymentId: string, paymentStatus: 'REJECTED' | 'CANCELLED') {
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+    const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
+    if (!order || order.status !== OrderStatus.PENDING_PAYMENT) return;
+    const warehouse = await tx.warehouse.findFirst({ where: { code: 'CD-SP-01' } }) || await tx.warehouse.findFirst();
+
+    if (warehouse) {
+      for (const item of order.items) {
+        const stockRows: any[] = await tx.$queryRaw`
+          SELECT id, "stockPhysical", "stockReservedOrder"
+          FROM "WarehouseStock"
+          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${item.variationId}
+          FOR UPDATE
+        `;
+        if (!stockRows.length) continue;
+        const stock = stockRows[0];
+        const reserved = Math.max(0, Number(stock.stockReservedOrder) - item.quantity);
+        await tx.warehouseStock.update({
+          where: { id: stock.id },
+          data: { stockReservedOrder: reserved },
+        });
+        await tx.stockMovement.create({
+          data: {
+            warehouseStockId: stock.id,
+            type: StockMovementType.RESERVE_RELEASE,
+            quantity: item.quantity,
+            balanceAfter: Number(stock.stockPhysical),
+            referenceDocument: order.id,
+            notes: `Liberação de reserva via webhook Mercado Pago (${paymentStatus}: ${externalPaymentId})`,
+          },
+        });
+      }
+    }
+
+    await tx.order.update({
+      where: { id: order.id },
+      data: { status: OrderStatus.CANCELLED, paymentStatus, paymentId: externalPaymentId, cancelledAt: new Date() },
+    });
+    await tx.auditLog.create({
+      data: {
+        tenantId: order.tenantId,
+        entityName: 'Order',
+        entityId: order.id,
+        action: 'PAYMENT_WEBHOOK_REJECTED',
+        beforeState: { status: OrderStatus.PENDING_PAYMENT },
+        afterState: { status: OrderStatus.CANCELLED, paymentStatus, externalPaymentId },
+      },
+    });
+  });
+}
+
+async function processRefundedPayment(orderId: string, externalPaymentId: string) {
+  await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Order" WHERE id = ${orderId} FOR UPDATE`;
+    const order = await tx.order.findUnique({ where: { id: orderId }, include: { items: true } });
+    const paidStatuses: OrderStatus[] = [
+      OrderStatus.PAID,
+      OrderStatus.PICKING,
+      OrderStatus.CHECKED,
+      OrderStatus.PACKED,
+      OrderStatus.SHIPPED,
+      OrderStatus.OUT_FOR_DELIVERY,
+      OrderStatus.DELIVERED,
+    ];
+    if (!order || !paidStatuses.includes(order.status)) return;
+    const warehouse = await tx.warehouse.findFirst({ where: { code: 'CD-SP-01' } }) || await tx.warehouse.findFirst();
+
+    if (warehouse) {
+      for (const item of order.items) {
+        const stockRows: any[] = await tx.$queryRaw`
+          SELECT id, "stockPhysical", "stockReservedOrder"
+          FROM "WarehouseStock"
+          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${item.variationId}
+          FOR UPDATE
+        `;
+        if (!stockRows.length) continue;
+        const stock = stockRows[0];
+        const physical = Number(stock.stockPhysical) + item.quantity;
+        await tx.warehouseStock.update({
+          where: { id: stock.id },
+          data: { stockPhysical: physical },
+        });
+        await tx.stockMovement.create({
+          data: {
+            warehouseStockId: stock.id,
+            type: StockMovementType.RETURN_IN_QA,
+            quantity: item.quantity,
+            balanceAfter: physical,
+            referenceDocument: order.id,
+            notes: `Estorno de estoque via webhook Mercado Pago (REFUNDED: ${externalPaymentId})`,
+          },
+        });
+      }
+    }
+
+    const currentCustomer = await tx.customer.findUnique({
+      where: { id: order.customerId },
+      select: { ordersCount: true, ltvTotal: true },
+    });
+    if (currentCustomer) {
+      await tx.customer.update({
+        where: { id: order.customerId },
+        data: {
+          ordersCount: Math.max(0, Number(currentCustomer.ordersCount || 0) - 1),
+          ltvTotal: Math.max(0, Number(currentCustomer.ltvTotal || 0) - Number(order.grossTotal || 0)),
+        },
+      });
+    }
+
+    await tx.order.update({
+      where: { id: order.id },
+      data: { status: OrderStatus.CANCELLED, paymentStatus: 'REFUNDED', paymentId: externalPaymentId, cancelledAt: new Date() },
+    });
+    await tx.auditLog.create({
+      data: {
+        tenantId: order.tenantId,
+        entityName: 'Order',
+        entityId: order.id,
+        action: 'PAYMENT_WEBHOOK_REFUNDED',
+        beforeState: { status: order.status },
+        afterState: { status: OrderStatus.CANCELLED, paymentStatus: 'REFUNDED', externalPaymentId },
+      },
     });
   });
 }

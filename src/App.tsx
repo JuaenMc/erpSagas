@@ -101,14 +101,72 @@ export default function App() {
     let erpStatus: Order['status'] = 'PENDING_PAYMENT';
     if (raw.status === 'PAID' || raw.status === 'PICKING') erpStatus = 'PAID';
     else if (raw.status === 'CHECKED' || raw.status === 'PACKED') erpStatus = 'LABEL_GENERATED';
-    else if (raw.status === 'SHIPPED') erpStatus = 'SHIPPED';
+    else if (raw.status === 'SHIPPED' || raw.status === 'OUT_FOR_DELIVERY') erpStatus = 'SHIPPED';
     else if (raw.status === 'DELIVERED') erpStatus = 'DELIVERED';
-    else if (raw.status === 'CANCELLED') erpStatus = 'CANCELLED';
+    else if (raw.status === 'CANCELLED' || raw.status === 'RETURN_REQUESTED' || raw.status === 'RETURNED') erpStatus = 'CANCELLED';
 
     let deliveryStatus: Order['deliveryStatus'] = 'PENDENTE';
-    if (raw.status === 'PAID') deliveryStatus = 'POSTADO';
+    if (raw.status === 'PAID' || raw.status === 'PACKED') deliveryStatus = 'POSTADO';
     else if (raw.status === 'SHIPPED') deliveryStatus = 'EM_TRANSITO';
+    else if (raw.status === 'OUT_FOR_DELIVERY') deliveryStatus = 'SAIU_ENTREGA';
     else if (raw.status === 'DELIVERED') deliveryStatus = 'ENTREGUE';
+    else if (raw.status === 'RETURN_REQUESTED' || raw.status === 'RETURNED') deliveryStatus = 'DEVOLVIDO';
+
+    const mappedItems = (Array.isArray(raw.items) ? raw.items : []).map((it: any, idx: number) => ({
+      id: it.id || `it-${idx}`,
+      productId: it.productId || it.variationId || `prod-${idx}`,
+      productName: it.name || it.productTitle || it.title || 'Peça SAGAS',
+      sku: it.sku || '',
+      size: it.size || 'Único',
+      color: it.color || 'Padrão',
+      quantity: Number(it.quantity || 1),
+      originalUnitPrice: Number(it.unitPrice || 0),
+      finalUnitPrice: Number(it.unitPrice || 0),
+      discountAllocated: 0,
+    }));
+
+    const computedItemsSubtotal = Math.round(
+      mappedItems.reduce((sum: number, item: any) => sum + item.finalUnitPrice * item.quantity, 0) * 100
+    ) / 100;
+    const resolvedSubtotal =
+      raw.subtotal !== undefined && raw.subtotal !== null
+        ? Number(raw.subtotal)
+        : computedItemsSubtotal > 0
+        ? computedItemsSubtotal
+        : Number(raw.total || raw.grossTotal || 0) - Number(raw.shipping || raw.shippingCharged || 0);
+
+    const rawPackages = Array.isArray(raw.packages) ? raw.packages : [];
+    const mappedPackages = rawPackages.map((pkg: any, idx: number) => {
+      const rawEvents = Array.isArray(pkg.eventsJson) ? pkg.eventsJson : [];
+      const pkgDeliveryStatus: Order['deliveryStatus'] =
+        pkg.currentStatus === 'DELIVERED'
+          ? 'ENTREGUE'
+          : pkg.currentStatus === 'OUT_FOR_DELIVERY'
+          ? 'SAIU_ENTREGA'
+          : pkg.currentStatus === 'IN_TRANSIT'
+          ? 'EM_TRANSITO'
+          : pkg.currentStatus === 'POSTED'
+          ? 'POSTADO'
+          : deliveryStatus;
+      return {
+        packageId: pkg.id || `pkg-${idx + 1}`,
+        packageLabel: `Volume ${pkg.packageIndex || idx + 1}`,
+        trackingCode: pkg.trackingCode || raw.trackingCode || '',
+        carrier: pkg.carrierName || 'Correios',
+        service: pkg.carrierName || raw.shippingMethod || 'CORREIOS_PAC',
+        weightKg: 0.4,
+        itemsCount: mappedItems.length,
+        currentStatus: pkgDeliveryStatus,
+        events: rawEvents.map((ev: any, evIdx: number) => ({
+          id: ev.id || `ev-${pkg.id || idx}-${evIdx}`,
+          orderId: raw.id,
+          timestamp: ev.timestamp || raw.updatedAt || raw.createdAt || new Date().toISOString(),
+          location: ev.location || 'CD Principal SAGAS - São Paulo/SP',
+          description: ev.description || 'Atualização de rastreio',
+          status: pkgDeliveryStatus,
+        })),
+      };
+    });
 
     return {
       id: raw.id,
@@ -129,25 +187,20 @@ export default function App() {
         state: raw.address?.state || '',
         zipCode: raw.address?.cep || raw.address?.zipCode || '',
       },
-      carrierService: raw.shippingMethod || 'CORREIOS_PAC',
-      items: (Array.isArray(raw.items) ? raw.items : []).map((it: any, idx: number) => ({
-        id: it.id || `it-${idx}`,
-        productId: it.productId || it.variationId || `prod-${idx}`,
-        productName: it.name || it.productTitle || it.title || 'Peça SAGAS',
-        sku: it.sku || '',
-        size: it.size || 'Único',
-        color: it.color || 'Padrão',
-        quantity: Number(it.quantity || 1),
-        originalUnitPrice: Number(it.unitPrice || 0),
-        finalUnitPrice: Number(it.unitPrice || 0),
-        discountAllocated: 0,
-      })),
-      subtotal:
-        Number(raw.total || raw.grossTotal || 0) -
-        Number(raw.shipping || raw.shippingCharged || 0),
+      carrierService: raw.shippingMethod || rawPackages[0]?.carrierName || 'CORREIOS_PAC',
+      items: mappedItems,
+      subtotal: resolvedSubtotal,
       discount: Number(raw.discountTotal || 0),
       shippingFee: Number(raw.shipping || raw.shippingCharged || 0),
       total: Number(raw.total || raw.grossTotal || 0),
+      paymentMethod: raw.paymentMethod || 'PIX',
+      paymentStatus: raw.paymentStatus || (raw.status === 'PENDING_PAYMENT' ? 'PENDING' : 'APPROVED'),
+      paidAt: raw.paidAt || null,
+      nfeKey: raw.nfeKey44 || raw.nfeKey || null,
+      nfeNumber: raw.nfeNumber || null,
+      nfeSeries: raw.nfeSeries || null,
+      nfeProtocol: raw.nfeProtocol || null,
+      couponCode: raw.couponCode || null,
       saleType: 'NORMAL',
       status: erpStatus,
       backendStatus: raw.status,
@@ -155,7 +208,10 @@ export default function App() {
       trackingNumber: raw.trackingCode || '',
       trackingCode: raw.trackingCode || undefined,
       deliveryStatus,
-      labelPrinted: ['PACKED', 'SHIPPED', 'DELIVERED'].includes(raw.status),
+      packages: mappedPackages,
+      trackingEvents: mappedPackages[0]?.events || [],
+      labelPrinted: Boolean(raw.labelPrintedAt) || ['PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(raw.status),
+      printedAt: raw.labelPrintedAt || undefined,
     };
   }
 
@@ -205,7 +261,12 @@ export default function App() {
 
     async function loadRealData() {
       try {
-        const resOrders = await apiClient.get<any>('/api/orders');
+        let resOrders: any;
+        try {
+          resOrders = await apiClient.get<any>('/api/admin/orders');
+        } catch {
+          resOrders = await apiClient.get<any>('/api/orders');
+        }
         const rawList = Array.isArray(resOrders) ? resOrders : resOrders?.data || [];
         setOrders(Array.isArray(rawList) ? rawList.map(mapBackendOrderToErpOrder) : []);
       } catch {

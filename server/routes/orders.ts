@@ -264,19 +264,65 @@ router.post('/', optionalAuth, async (req: AuthRequest, res: Response, next: Nex
         },
       });
 
-      // 2b. Agregar quantidades por variationId ordenadas lexicograficamente antes do SELECT FOR UPDATE (previne oversell por duplicidade e deadlocks)
+      // 2a-bis. Persistir endereço inline quando addressId não foi informado
+      let resolvedAddressId: string | undefined = addressId ? String(addressId) : undefined;
+      const inlineAddress = req.body.address || customer?.address;
+      if (!resolvedAddressId && inlineAddress && inlineAddress.street && inlineAddress.city) {
+        const createdAddress = await tx.address.create({
+          data: {
+            ...(authenticatedUserId ? { userId: authenticatedUserId } : {}),
+            customerId: customerRecord.id,
+            recipientName: inlineAddress.recipientName || customerName,
+            street: String(inlineAddress.street).trim(),
+            number: String(inlineAddress.number || 'S/N').trim(),
+            complement: inlineAddress.complement ? String(inlineAddress.complement).trim() : null,
+            neighborhood: String(inlineAddress.neighborhood || 'Centro').trim(),
+            city: String(inlineAddress.city).trim(),
+            state: String(inlineAddress.state || 'SP').trim().slice(0, 2).toUpperCase(),
+            cep: String(inlineAddress.cep || inlineAddress.zipCode || customer?.zipCode || '').replace(/\D/g, '') || '00000000',
+          },
+        });
+        resolvedAddressId = createdAddress.id;
+      }
+
+      // 2b. Agregar quantidades por variationId (com fallback por variationSku/sku) ordenadas lexicograficamente antes do SELECT FOR UPDATE
       const aggregatedItemsMap = new Map<string, number>();
       for (const item of items) {
-        const requestedVarId = String(item.variationId || '').trim();
-        if (!requestedVarId) {
+        const rawVarId = String(item.variationId || '').trim();
+        const rawSku = String(item.variationSku || item.sku || '').trim();
+        let resolvedVarId = rawVarId;
+
+        if (resolvedVarId) {
+          const byId = await tx.productVariation.findUnique({
+            where: { id: resolvedVarId },
+            select: { id: true },
+          });
+          if (!byId) {
+            const candidateSku = rawSku || resolvedVarId;
+            const bySku = await tx.productVariation.findFirst({
+              where: { sku: candidateSku, deletedAt: null },
+              select: { id: true },
+            });
+            if (bySku) resolvedVarId = bySku.id;
+          }
+        } else if (rawSku) {
+          const bySku = await tx.productVariation.findFirst({
+            where: { sku: rawSku, deletedAt: null },
+            select: { id: true },
+          });
+          if (bySku) resolvedVarId = bySku.id;
+          else resolvedVarId = rawSku;
+        }
+
+        if (!resolvedVarId) {
           const err: any = new Error('variationId inválido.');
           err.statusCode = 400;
           err.name = 'ValidationError';
           throw err;
         }
         aggregatedItemsMap.set(
-          requestedVarId,
-          (aggregatedItemsMap.get(requestedVarId) || 0) + item.quantity
+          resolvedVarId,
+          (aggregatedItemsMap.get(resolvedVarId) || 0) + item.quantity
         );
       }
       const sortedAggregatedItems = Array.from(aggregatedItemsMap.entries()).sort(([a], [b]) =>
@@ -407,29 +453,36 @@ router.post('/', optionalAuth, async (req: AuthRequest, res: Response, next: Nex
         }
       }
 
-      // Frete e desconto PIX calculados no servidor.
-      const merchandiseSubtotal = calculatedGrossTotal - appliedDiscount;
-      if (String(paymentMethod).toUpperCase() === 'PIX') {
-        appliedDiscount = Math.round((appliedDiscount + merchandiseSubtotal * 0.05) * 100) / 100;
-      }
+      // Frete e desconto PIX calculados no servidor com arredondamento consistente de 2 casas.
+      const subtotal = Math.round(calculatedGrossTotal * 100) / 100;
+      const couponDiscount = Math.round(appliedDiscount * 100) / 100;
+      const afterCouponSubtotal = Math.max(0, Math.round((subtotal - couponDiscount) * 100) / 100);
+      const pixDiscount =
+        String(paymentMethod).toUpperCase() === 'PIX'
+          ? Math.round(afterCouponSubtotal * 0.05 * 100) / 100
+          : 0;
+      const discountTotal = Math.round((couponDiscount + pixDiscount) * 100) / 100;
+
       let shippingCost = 0;
-      if (addressId) {
-        const address = await tx.address.findUnique({ where: { id: String(addressId) } });
+      if (resolvedAddressId) {
+        const address = await tx.address.findUnique({ where: { id: resolvedAddressId } });
         shippingCost = calculateShippingCost({
           method: shipping?.method,
-          cep: address?.cep,
+          cep: address?.cep || inlineAddress?.cep || inlineAddress?.zipCode || customer?.zipCode,
           weightGrams: totalWeightGrams,
-          subtotal: merchandiseSubtotal,
+          subtotal: afterCouponSubtotal,
         });
       } else {
         shippingCost = calculateShippingCost({
           method: shipping?.method,
-          cep: customer?.zipCode,
+          cep: inlineAddress?.cep || inlineAddress?.zipCode || customer?.zipCode,
           weightGrams: totalWeightGrams,
-          subtotal: merchandiseSubtotal,
+          subtotal: afterCouponSubtotal,
         });
       }
-      calculatedGrossTotal = Math.max(0, merchandiseSubtotal - (String(paymentMethod).toUpperCase() === 'PIX' ? merchandiseSubtotal * 0.05 : 0)) + shippingCost;
+      shippingCost = Math.round(shippingCost * 100) / 100;
+      appliedDiscount = discountTotal;
+      calculatedGrossTotal = Math.round((Math.max(0, subtotal - discountTotal) + shippingCost) * 100) / 100;
 
       // 2c. Atualizar estoque reservado de forma atômica (stockReservedOrder += qty)
       for (const update of stockUpdates) {
@@ -461,7 +514,7 @@ router.post('/', optionalAuth, async (req: AuthRequest, res: Response, next: Nex
           grossTotal: calculatedGrossTotal,
           discountTotal: appliedDiscount,
           shippingCharged: shippingCost,
-          ...(addressId ? { addressId: String(addressId) } : {}),
+          ...(resolvedAddressId ? { addressId: resolvedAddressId } : {}),
           platformFeeTotal,
           netRevenue: calculatedGrossTotal - platformFeeTotal,
           couponCode: couponCode || null,
@@ -716,6 +769,7 @@ router.post('/:id/payment-confirmed', requireAdmin, async (req: Request, res: Re
           status: OrderStatus.PAID,
           paidAt: paidAt ? new Date(paidAt) : new Date(),
           paymentStatus: 'APPROVED',
+          ...(externalPaymentId ? { paymentId: String(externalPaymentId) } : {}),
           updatedAt: paidAt ? new Date(paidAt) : new Date(),
         },
       });
@@ -1081,36 +1135,61 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response, next: NextF
       skip: safeOffset,
     });
 
-    const formatted = orders.map(o => ({
-      id: o.id,
-      orderNumber: o.orderNumber,
-      externalOrderId: o.externalOrderId,
-      channel: o.channel,
-      status: o.status,
-      trackingCode: o.trackingCode || o.packages?.[0]?.trackingCode || null,
-      customerId: o.customerId || o.customer.id,
-      customerName: o.customer.fullName,
-      customerEmail: o.customer.email,
-      customerPhone: o.customer.phone,
-      address: o.address,
-      total: Number(o.grossTotal),
-      grossTotal: Number(o.grossTotal),
-      shipping: Number(o.shippingCharged),
-      createdAt: o.createdAt.toISOString(),
-      updatedAt: o.updatedAt.toISOString(),
-      items: (o.items || []).map(it => ({
-        id: it.id,
-        productId: it.variation?.product?.id || '',
-        variationId: it.variationId,
-        name: it.variation?.product?.title || 'Produto removido',
-        sku: it.variation?.sku || '',
-        size: it.variation?.size || 'Único',
-        color: it.variation?.color || 'Padrão',
-        image: it.variation?.product?.coverImageUrl || '',
-        quantity: it.quantity,
-        unitPrice: Number(it.unitPrice || 0),
-      })),
-    }));
+    const formatted = orders.map(o => {
+      const itemsSubtotal = Math.round(
+        (o.items || []).reduce(
+          (sum, it) => sum + Number(it.unitPrice || 0) * Number(it.quantity || 1),
+          0
+        ) * 100
+      ) / 100;
+
+      return {
+        id: o.id,
+        orderNumber: o.orderNumber,
+        externalOrderId: o.externalOrderId,
+        channel: o.channel,
+        status: o.status,
+        paymentMethod: o.paymentMethod || 'PIX',
+        paymentStatus: o.paymentStatus || (o.status === 'PENDING_PAYMENT' ? 'PENDING' : 'APPROVED'),
+        paidAt: o.paidAt ? o.paidAt.toISOString() : null,
+        shippedAt: o.shippedAt ? o.shippedAt.toISOString() : null,
+        deliveredAt: o.deliveredAt ? o.deliveredAt.toISOString() : null,
+        couponCode: o.couponCode || null,
+        nfeKey44: o.nfeKey44 || null,
+        nfeNumber: o.nfeNumber || null,
+        nfeSeries: o.nfeSeries || null,
+        nfeProtocol: o.nfeProtocol || null,
+        labelPrintedAt: o.labelPrintedAt ? o.labelPrintedAt.toISOString() : null,
+        trackingCode: o.trackingCode || o.packages?.[0]?.trackingCode || null,
+        customerId: o.customerId || o.customer.id,
+        customerName: o.customer.fullName,
+        customerEmail: o.customer.email,
+        customerPhone: o.customer.phone,
+        address: o.address,
+        packages: o.packages || [],
+        subtotal: itemsSubtotal,
+        discountTotal: Number(o.discountTotal || 0),
+        total: Number(o.grossTotal),
+        grossTotal: Number(o.grossTotal),
+        shipping: Number(o.shippingCharged),
+        shippingCharged: Number(o.shippingCharged),
+        createdAt: o.createdAt.toISOString(),
+        updatedAt: o.updatedAt.toISOString(),
+        items: (o.items || []).map(it => ({
+          id: it.id,
+          productId: it.variation?.product?.id || '',
+          variationId: it.variationId,
+          name: it.variation?.product?.title || 'Produto removido',
+          productTitle: it.variation?.product?.title || 'Produto removido',
+          sku: it.variation?.sku || '',
+          size: it.variation?.size || 'Único',
+          color: it.variation?.color || 'Padrão',
+          image: it.variation?.product?.coverImageUrl || '',
+          quantity: it.quantity,
+          unitPrice: Number(it.unitPrice || 0),
+        })),
+      };
+    });
 
     return res.status(200).json({
       success: true,
@@ -1134,6 +1213,7 @@ router.get('/:id', optionalAuth, async (req: AuthRequest, res: Response, next: N
       where: { id },
       include: {
         customer: true,
+        address: true,
         items: {
           include: {
             variation: {
@@ -1150,6 +1230,7 @@ router.get('/:id', optionalAuth, async (req: AuthRequest, res: Response, next: N
         where: { orderNumber: id },
         include: {
           customer: true,
+          address: true,
           items: {
             include: {
               variation: {
@@ -1193,6 +1274,18 @@ router.get('/:id', optionalAuth, async (req: AuthRequest, res: Response, next: N
         externalOrderId: order.externalOrderId,
         channel: order.channel,
         status: order.status,
+        paymentMethod: order.paymentMethod || 'PIX',
+        paymentStatus: order.paymentStatus || (order.status === 'PENDING_PAYMENT' ? 'PENDING' : 'APPROVED'),
+        paymentId: order.paymentId || null,
+        trackingCode: order.trackingCode || order.packages?.[0]?.trackingCode || null,
+        paidAt: order.paidAt ? order.paidAt.toISOString() : null,
+        shippedAt: order.shippedAt ? order.shippedAt.toISOString() : null,
+        deliveredAt: order.deliveredAt ? order.deliveredAt.toISOString() : null,
+        nfeKey44: order.nfeKey44 || null,
+        nfeNumber: order.nfeNumber || null,
+        nfeSeries: order.nfeSeries || null,
+        nfeProtocol: order.nfeProtocol || null,
+        address: order.address || null,
         customer: {
           id: order.customer.id,
           fullName: order.customer.fullName,
