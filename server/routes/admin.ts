@@ -2,6 +2,16 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { OrderStatus, StockMovementType } from '@prisma/client';
 import { prisma } from '../db';
 import { requireAdmin } from '../middleware/auth';
+import {
+  emitNFeForOrder,
+  extractCustomerCpfCnpj,
+  findOrderByIdOrNumber,
+  getOrderDanfePdfBuffer,
+} from '../services/nfe/orderNfeService';
+import {
+  generateOrderLabelPdf,
+  generateOrderLabelZpl,
+} from '../services/nfe/label100x150';
 
 const router = Router();
 router.use(requireAdmin);
@@ -229,10 +239,17 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
         shippingCharged: Number(o.shippingCharged),
         netRevenue: Number(o.netRevenue),
         couponCode: o.couponCode || null,
-        nfeKey44: o.nfeKey44 || null,
+        nfeKey44: o.nfeKey44 ? o.nfeKey44.trim() : null,
         nfeNumber: o.nfeNumber || null,
         nfeSeries: o.nfeSeries || null,
         nfeProtocol: o.nfeProtocol || null,
+        nfeStatus: o.nfeStatus || (o.nfeKey44 ? 'AUTORIZADA' : null),
+        nfeError: o.nfeError || null,
+        nfeEmittedAt: o.nfeEmittedAt ? o.nfeEmittedAt.toISOString() : null,
+        driveFileId: o.driveFileId || null,
+        driveDanfeFileId: o.driveDanfeFileId || null,
+        marketplaceLabelUrl: o.marketplaceLabelUrl || null,
+        customerDoc: extractCustomerCpfCnpj(o.customer?.cpfEnc) || '',
         labelPrintedAt: o.labelPrintedAt ? o.labelPrintedAt.toISOString() : null,
         createdAt: o.createdAt.toISOString(),
         paidAt: o.paidAt ? o.paidAt.toISOString() : null,
@@ -854,6 +871,167 @@ router.get('/reports', async (req: Request, res: Response, next: NextFunction) =
         topProducts,
       },
     });
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ============================================================================
+// 6. POST /api/admin/orders/:id/emit-nfe - Emissão NF-e real a partir de pedido Neon
+// ============================================================================
+router.post('/orders/:id/emit-nfe', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const overrideCustomerDoc =
+      typeof req.body?.customerDoc === 'string' ? req.body.customerDoc : undefined;
+
+    const result = await emitNFeForOrder({
+      orderId: id,
+      actorUserId: (req as any).user?.id,
+      ipAddress:
+        (req.headers['x-forwarded-for'] as string)?.split(',')[0] ||
+        req.socket.remoteAddress ||
+        '127.0.0.1',
+      userAgent: req.headers['user-agent'] || 'erp-admin',
+      overrideCustomerDoc,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `NF-e nº ${result.nfeNumber} autorizada com sucesso pela SEFAZ.`,
+      data: result,
+    });
+  } catch (error: any) {
+    if (error?.statusCode && error.statusCode >= 400 && error.statusCode < 500) {
+      return res.status(error.statusCode).json({
+        success: false,
+        error: error.name || 'NFeError',
+        message: error.message || 'Falha ao emitir NF-e.',
+        ...(error.details ? { details: error.details } : {}),
+      });
+    }
+    next(error);
+  }
+});
+
+// ============================================================================
+// 7. GET /api/admin/orders/:id/nfe.xml - Download do XML autorizado (nfeProc)
+// ============================================================================
+router.get('/orders/:id/nfe.xml', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const order = await findOrderByIdOrNumber(req.params.id);
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: 'Pedido não encontrado.',
+      });
+    }
+    if (!order.nfeKey44 || !order.nfeXml) {
+      return res.status(404).json({
+        success: false,
+        error: 'NFeXmlNotFound',
+        message: 'XML da NF-e ainda não disponível para este pedido.',
+      });
+    }
+
+    const chave = order.nfeKey44.trim();
+    res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="${chave}.xml"`);
+    return res.status(200).send(order.nfeXml);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ============================================================================
+// 8. GET /api/admin/orders/:id/nfe.pdf - Download/visualização do DANFE PDF
+// ============================================================================
+router.get('/orders/:id/nfe.pdf', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const order = await findOrderByIdOrNumber(req.params.id);
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: 'Pedido não encontrado.',
+      });
+    }
+
+    const pdfBuffer = await getOrderDanfePdfBuffer(order);
+    const chave = (order.nfeKey44 || order.orderNumber).trim();
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="${chave}-danfe.pdf"`);
+    return res.status(200).send(pdfBuffer);
+  } catch (error: any) {
+    if (error?.statusCode === 404) {
+      return res.status(404).json({
+        success: false,
+        error: error.name || 'DanfeNotFoundError',
+        message: error.message,
+      });
+    }
+    next(error);
+  }
+});
+
+// ============================================================================
+// 9. GET /api/admin/orders/:id/label.zpl - Etiqueta única 100x150 em ZPL nativo
+// ============================================================================
+router.get('/orders/:id/label.zpl', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const order = await findOrderByIdOrNumber(req.params.id);
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: 'Pedido não encontrado.',
+      });
+    }
+
+    const zoneAHeightDots = req.query.zoneAHeightDots
+      ? Number(req.query.zoneAHeightDots)
+      : undefined;
+    const zpl = generateOrderLabelZpl(order, {
+      zoneAHeightDots: Number.isFinite(zoneAHeightDots) ? zoneAHeightDots : undefined,
+    });
+
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="etiqueta-100x150-${order.orderNumber}.zpl"`
+    );
+    return res.status(200).send(zpl);
+  } catch (error) {
+    next(error);
+  }
+});
+
+// ============================================================================
+// 10. GET /api/admin/orders/:id/label.pdf - Etiqueta única 100x150 em PDF
+// ============================================================================
+router.get('/orders/:id/label.pdf', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const order = await findOrderByIdOrNumber(req.params.id);
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: 'Pedido não encontrado.',
+      });
+    }
+
+    const zoneAHeightMm = req.query.zoneAHeightMm ? Number(req.query.zoneAHeightMm) : undefined;
+    const pdfBuffer = await generateOrderLabelPdf(order, {
+      zoneAHeightMm: Number.isFinite(zoneAHeightMm) ? zoneAHeightMm : undefined,
+    });
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader(
+      'Content-Disposition',
+      `inline; filename="etiqueta-100x150-${order.orderNumber}.pdf"`
+    );
+    return res.status(200).send(pdfBuffer);
   } catch (error) {
     next(error);
   }

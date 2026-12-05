@@ -106,18 +106,35 @@ export interface NFeEmitenteConfig {
   };
 }
 
+export type NFeEnvironment = 'homologation' | 'production';
+
 export interface NFeRuntimeConfig {
-  env: 'homologation';
-  /** 2 = Homologação (travado em Fase 1). */
-  ambiente: 2;
+  env: NFeEnvironment;
+  /** 1 = Produção (somente com NFE_ALLOW_PRODUCTION=true), 2 = Homologação. */
+  ambiente: 1 | 2;
   pfxPath: string;
   pfxPassword: string;
+  /** Caminho para cadeia de CAs ICP-Brasil PEM (obrigatória em produção). */
+  icpCaChainPath: string;
   emitente: NFeEmitenteConfig;
   cUF: number;
   ncmPadrao: string;
   csosnPadrao: NFeCsosn;
   seriePadrao: string;
   outputDir: string;
+}
+
+export interface NFeIssuerPublicSummary {
+  razaoSocial: string;
+  fantasia: string;
+  cnpj: string;
+  ie?: string;
+  uf: string;
+  cidade: string;
+  logradouro: string;
+  numero: string;
+  bairro: string;
+  cep: string;
 }
 
 export function onlyDigits(value: string): string {
@@ -186,8 +203,7 @@ export function resolveCrt(value?: string): 1 | 4 {
 }
 
 /**
- * TRAVA DE SEGURANÇA OBRIGATÓRIA DA FASE 1.
- * Bloqueia em runtime qualquer tentativa de executar fora do ambiente de homologação.
+ * TRAVA DE SEGURANÇA (Fase 1 — compatibilidade): exige explicitamente homologation.
  */
 export function assertHomologationOnly(envValue: string | undefined = process.env.NFE_ENV): void {
   if (envValue !== 'homologation') {
@@ -197,6 +213,54 @@ export function assertHomologationOnly(envValue: string | undefined = process.en
         `Apontar para produção é estritamente proibido nesta fase.`
     );
   }
+}
+
+/**
+ * TRAVA DE SEGURANÇA (Fase 2 — Go-Live controlado):
+ * - NFE_ENV="homologation" -> permitido (tpAmb=2)
+ * - NFE_ENV="production"   -> permitido SOMENTE com NFE_ALLOW_PRODUCTION="true" explícito (tpAmb=1)
+ * - Qualquer outro valor   -> BLOQUEADO
+ */
+export function assertNFeEnvironmentAllowed(
+  envValue: string | undefined = process.env.NFE_ENV,
+  allowProduction: string | undefined = process.env.NFE_ALLOW_PRODUCTION
+): { env: NFeEnvironment; ambiente: 1 | 2 } {
+  if (envValue === 'homologation') {
+    return { env: 'homologation', ambiente: 2 };
+  }
+  if (envValue === 'production') {
+    if (allowProduction !== 'true') {
+      throw new Error(
+        `BLOQUEADO: NFE_ENV="production" exige NFE_ALLOW_PRODUCTION="true" explícito no ambiente ` +
+          `(após concluir o checklist de go-live em docs/NFE.md).`
+      );
+    }
+    return { env: 'production', ambiente: 1 };
+  }
+  throw new Error(
+    `BLOQUEADO: NFE_ENV deve ser "homologation" (ou "production" com NFE_ALLOW_PRODUCTION="true"). ` +
+      `Valor atual: "${envValue ?? '(não definido)'}".`
+  );
+}
+
+/**
+ * Retorna resumo público do emitente (sem segredos/certificado) para impressão na etiqueta 100x150.
+ */
+export function getIssuerPublicSummary(): NFeIssuerPublicSummary {
+  loadNFeDotenv();
+  const cnpj = onlyDigits(process.env.NFE_CNPJ || '');
+  return {
+    razaoSocial: process.env.NFE_RAZAO_SOCIAL?.trim() || 'SAGAS MODA MEI',
+    fantasia: process.env.NFE_FANTASIA?.trim() || 'SAGAS.MODA',
+    cnpj,
+    ie: process.env.NFE_IE?.trim() || undefined,
+    uf: (process.env.NFE_ENDERECO_UF || 'SP').trim().toUpperCase(),
+    cidade: process.env.NFE_ENDERECO_CIDADE?.trim() || 'Sao Paulo',
+    logradouro: process.env.NFE_ENDERECO_LOGRADOURO?.trim() || '',
+    numero: process.env.NFE_ENDERECO_NUMERO?.trim() || '',
+    bairro: process.env.NFE_ENDERECO_BAIRRO?.trim() || '',
+    cep: onlyDigits(process.env.NFE_ENDERECO_CEP || ''),
+  };
 }
 
 function requireEnv(name: string): string {
@@ -212,8 +276,11 @@ function requireEnv(name: string): string {
 export function loadNFeConfig(options?: { skipCertificateFileCheck?: boolean }): NFeRuntimeConfig {
   loadNFeDotenv();
 
-  // Trava obrigatória da Fase 1 antes de ler qualquer credencial ou inicializar a lib
-  assertHomologationOnly(process.env.NFE_ENV);
+  // Trava obrigatória: produção só com NFE_ALLOW_PRODUCTION=true explícito
+  const { env, ambiente } = assertNFeEnvironmentAllowed(
+    process.env.NFE_ENV,
+    process.env.NFE_ALLOW_PRODUCTION
+  );
 
   const pfxPathRaw = requireEnv('NFE_PFX_PATH');
   const pfxPath = path.isAbsolute(pfxPathRaw) ? pfxPathRaw : path.resolve(process.cwd(), pfxPathRaw);
@@ -222,6 +289,18 @@ export function loadNFeConfig(options?: { skipCertificateFileCheck?: boolean }):
   if (!options?.skipCertificateFileCheck && !fs.existsSync(pfxPath)) {
     throw new Error(
       `Certificado A1 (.pfx) não encontrado no caminho informado em NFE_PFX_PATH: "${pfxPath}".`
+    );
+  }
+
+  const icpCaChainRaw = process.env.NFE_ICP_CA_PATH?.trim() || path.join('certs', 'icp-brasil-chain.pem');
+  const icpCaChainPath = path.isAbsolute(icpCaChainRaw)
+    ? icpCaChainRaw
+    : path.resolve(process.cwd(), icpCaChainRaw);
+
+  if (env === 'production' && !options?.skipCertificateFileCheck && !fs.existsSync(icpCaChainPath)) {
+    throw new Error(
+      `Cadeia de CAs ICP-Brasil obrigatória em produção não encontrada em "${icpCaChainPath}". ` +
+        `Consulte docs/NFE.md para baixar e montar certs/icp-brasil-chain.pem.`
     );
   }
 
@@ -269,10 +348,11 @@ export function loadNFeConfig(options?: { skipCertificateFileCheck?: boolean }):
   );
 
   return {
-    env: 'homologation',
-    ambiente: 2,
+    env,
+    ambiente,
     pfxPath,
     pfxPassword,
+    icpCaChainPath,
     emitente: {
       cnpj,
       ie: ieDigits,

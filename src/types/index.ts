@@ -90,8 +90,14 @@ export interface Product {
   brand: string;
   basePrice: number;
   costPrice: number;
-  categoryId: 'infantil' | 'feminino' | 'masculino';
+  /** Slug normalizado da categoria real (ex.: 'feminino', 'infantil', 'acessorios', 'geral'). */
+  categoryId: string;
   categoryLabel: string;
+  /** ID real da categoria no banco (Category.id). */
+  categoryDbId?: string;
+  /** Elegibilidade real a combos calculada pelo backend (regras ativas / kits). */
+  isComboEligible?: boolean;
+  comboTags?: string[];
   imageUrl: string;
   secondaryImages: string[];
   weightGrams: number;
@@ -224,16 +230,29 @@ export interface Order {
     state: string;
     zipCode: string;
   };
-  carrierService: 'SPX_EXPRESS' | 'MERCADO_ENVIOS' | 'CORREIOS_SEDEX' | 'MELHOR_ENVIO';
+  carrierService: 'SPX_EXPRESS' | 'MERCADO_ENVIOS' | 'CORREIOS_SEDEX' | 'CORREIOS_PAC' | 'MELHOR_ENVIO' | string;
   items: OrderItem[];
   subtotal: number;
   discount: number;
   shippingFee: number;
   total: number;
+  paymentMethod?: string;
+  paymentStatus?: string;
+  paidAt?: string | null;
+  nfeKey?: string | null;
+  nfeNumber?: string | null;
+  nfeSeries?: string | null;
+  nfeProtocol?: string | null;
+  nfeStatus?: 'PENDENTE' | 'AUTORIZADA' | 'REJEITADA' | null;
+  nfeError?: string | null;
+  nfeEmittedAt?: string | null;
+  driveFileId?: string | null;
+  marketplaceLabelUrl?: string | null;
+  couponCode?: string | null;
   comboApplied?: string;
   saleType: 'NORMAL' | 'COMBO' | 'FLASH_SALE';
   status: 'PENDING_PAYMENT' | 'PAID' | 'PROCESSING' | 'LABEL_GENERATED' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED';
-  backendStatus?: 'PENDING_PAYMENT' | 'PAID' | 'PICKING' | 'PACKED' | 'SHIPPED' | 'DELIVERED' | 'CANCELLED';
+  backendStatus?: 'PENDING_PAYMENT' | 'PAID' | 'PICKING' | 'CHECKED' | 'PACKED' | 'SHIPPED' | 'OUT_FOR_DELIVERY' | 'DELIVERED' | 'RETURN_REQUESTED' | 'RETURNED' | 'CANCELLED';
   createdAt: string;
   trackingNumber: string;
   trackingCode?: string; // Código oficial rastreio

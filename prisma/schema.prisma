@@ -602,13 +602,22 @@ model Order {
   netRevenue       Decimal @db.Decimal(12, 2)
 
   // M06: Fiscal NF-e & Etiqueta 10x15cm com DANFE Simplificado
-  nfeKey44         String?   @db.Char(44)
-  nfeNumber        String?
-  nfeSeries        String?
-  nfeProtocol      String?
-  nfeXmlStorageKey String?
-  label10x15ZplUrl String?
-  labelPrintedAt   DateTime?
+  nfeKey44            String?   @db.Char(44)
+  nfeNumber           String?
+  nfeSeries           String?
+  nfeProtocol         String?
+  nfeXmlStorageKey    String?
+  nfeXml              String?   @db.Text
+  nfeDanfePath        String?
+  nfeDanfeBase64      String?   @db.Text
+  nfeStatus           String?   // PENDENTE | AUTORIZADA | REJEITADA
+  nfeError            String?   @db.Text
+  nfeEmittedAt        DateTime?
+  driveFileId         String?
+  driveDanfeFileId    String?
+  marketplaceLabelUrl String?
+  label10x15ZplUrl    String?
+  labelPrintedAt      DateTime?
 
   // M09: Omnichannel Físico
   isClickAndCollect Boolean @default(false)

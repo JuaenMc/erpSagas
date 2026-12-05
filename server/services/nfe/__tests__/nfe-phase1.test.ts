@@ -24,6 +24,7 @@ function makeFakeConfig(overrides?: Partial<NFeRuntimeConfig>): NFeRuntimeConfig
     ambiente: 2,
     pfxPath: '/tmp/cert-ficticio.pfx',
     pfxPassword: 'fake-password',
+    icpCaChainPath: '/tmp/icp-brasil-chain.pem',
     emitente: {
       cnpj: '11222333000181',
       ie: '123456789012',

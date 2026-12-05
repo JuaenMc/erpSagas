@@ -11,7 +11,7 @@ import type {
   NFeWizardProps,
 } from '@nfewizard/types';
 import {
-  assertHomologationOnly,
+  assertNFeEnvironmentAllowed,
   loadNFeConfig,
   normalizeUf,
   onlyDigits,
@@ -140,11 +140,15 @@ export function buildNFeDocument(
   payload: EmitirNFePayload,
   config: NFeRuntimeConfig
 ): NFe {
-  // Dupla verificação de segurança: jamais construir payload para ambiente de produção (tpAmb = 1)
-  assertHomologationOnly(config.env);
-  if (config.ambiente !== 2) {
-    throw new Error('BLOQUEADO (Fase 1): ambiente diferente de 2 (Homologação).');
+  // Valida trava de ambiente (homologation livre; production exige NFE_ALLOW_PRODUCTION=true)
+  const { ambiente } = assertNFeEnvironmentAllowed(
+    config.env,
+    process.env.NFE_ALLOW_PRODUCTION
+  );
+  if (config.ambiente !== ambiente) {
+    throw new Error(`BLOQUEADO: ambiente inconsistente (${config.ambiente}) para env="${config.env}".`);
   }
+  const isHomologation = config.ambiente === 2;
 
   if (!payload.itens || payload.itens.length === 0) {
     throw new Error('Payload de emissão inválido: informe ao menos 1 item.');
@@ -183,26 +187,71 @@ export function buildNFeDocument(
   let somaFreteItens = 0;
   let somaDescontoItens = 0;
 
-  const detItens: DetProd[] = payload.itens.map((item, idx) => {
+  const itemValues = payload.itens.map((item, idx) => {
     if (item.quantidade <= 0 || item.valorUnitario <= 0) {
       throw new Error(
         `Item #${idx + 1} (${item.codigo}) inválido: quantidade e valorUnitario devem ser maiores que zero.`
       );
     }
+    return Number((item.quantidade * item.valorUnitario).toFixed(2));
+  });
 
+  const somaBrutaItens = Number(itemValues.reduce((acc, v) => acc + v, 0).toFixed(2));
+  const explicitFreteSum = Number(
+    payload.itens.reduce((acc, it) => acc + Number(it.frete ?? 0), 0).toFixed(2)
+  );
+  const explicitDescSum = Number(
+    payload.itens.reduce((acc, it) => acc + Number(it.desconto ?? 0), 0).toFixed(2)
+  );
+
+  // Rateio proporcional de frete/desconto informados no nível da nota ANTES de montar `prod`
+  // (garante ordem exata do schema XML leiauteNFe_v4.00: vUnTrib -> vFrete -> vDesc -> indTot)
+  const fretePorItem: number[] = payload.itens.map((it) => Number(it.frete ?? 0));
+  if (totalFrete > 0 && explicitFreteSum === 0 && somaBrutaItens > 0) {
+    let accFrete = 0;
+    for (let i = 0; i < payload.itens.length; i++) {
+      if (i === payload.itens.length - 1) {
+        fretePorItem[i] = Number((totalFrete - accFrete).toFixed(2));
+      } else {
+        const share = Number(((totalFrete * itemValues[i]) / somaBrutaItens).toFixed(2));
+        fretePorItem[i] = share;
+        accFrete = Number((accFrete + share).toFixed(2));
+      }
+    }
+  } else if (explicitFreteSum > 0) {
+    totalFrete = explicitFreteSum;
+  }
+
+  const descPorItem: number[] = payload.itens.map((it) => Number(it.desconto ?? 0));
+  if (totalDesconto > 0 && explicitDescSum === 0 && somaBrutaItens > 0) {
+    let accDesc = 0;
+    for (let i = 0; i < payload.itens.length; i++) {
+      if (i === payload.itens.length - 1) {
+        descPorItem[i] = Number((totalDesconto - accDesc).toFixed(2));
+      } else {
+        const share = Number(((totalDesconto * itemValues[i]) / somaBrutaItens).toFixed(2));
+        descPorItem[i] = share;
+        accDesc = Number((accDesc + share).toFixed(2));
+      }
+    }
+  } else if (explicitDescSum > 0) {
+    totalDesconto = explicitDescSum;
+  }
+
+  const detItens: DetProd[] = payload.itens.map((item, idx) => {
     const ncm = onlyDigits(item.ncm || config.ncmPadrao);
     if (ncm.length !== 8) {
       throw new Error(`NCM inválido no item #${idx + 1}: "${ncm}". Esperado 8 dígitos.`);
     }
 
     const itemCsosn = Number(resolveCsosn(item.csosn ?? defaultCsosn)) as 102 | 103;
-    const vProdItem = Number((item.quantidade * item.valorUnitario).toFixed(2));
-    totalProdutos += vProdItem;
+    const vProdItem = itemValues[idx];
+    totalProdutos = Number((totalProdutos + vProdItem).toFixed(2));
 
-    const vFreteItem = Number(item.frete ?? 0);
-    const vDescItem = Number(item.desconto ?? 0);
-    somaFreteItens += vFreteItem;
-    somaDescontoItens += vDescItem;
+    const vFreteItem = fretePorItem[idx];
+    const vDescItem = descPorItem[idx];
+    somaFreteItens = Number((somaFreteItens + vFreteItem).toFixed(2));
+    somaDescontoItens = Number((somaDescontoItens + vDescItem).toFixed(2));
 
     const unidade = (item.unidade || 'UN').trim().toUpperCase();
 
@@ -211,7 +260,7 @@ export function buildNFeDocument(
         cProd: item.codigo,
         cEAN: 'SEM GTIN',
         xProd:
-          idx === 0
+          isHomologation && idx === 0
             ? 'NOTA FISCAL EMITIDA EM AMBIENTE DE HOMOLOGACAO - SEM VALOR FISCAL'
             : item.descricao,
         NCM: ncm,
@@ -255,18 +304,8 @@ export function buildNFeDocument(
     };
   });
 
-  // Se o frete/desconto foi informado apenas no nível da nota, aloca no primeiro item para manter consistência W16 da SEFAZ
-  if (totalFrete > 0 && somaFreteItens === 0) {
-    detItens[0].prod.vFrete = formatDecimal(totalFrete, 2);
-  } else if (somaFreteItens > 0) {
-    totalFrete = somaFreteItens;
-  }
-
-  if (totalDesconto > 0 && somaDescontoItens === 0) {
-    detItens[0].prod.vDesc = formatDecimal(totalDesconto, 2);
-  } else if (somaDescontoItens > 0) {
-    totalDesconto = somaDescontoItens;
-  }
+  totalFrete = somaFreteItens;
+  totalDesconto = somaDescontoItens;
 
   const valorTotalNota = Number((totalProdutos + totalFrete - totalDesconto).toFixed(2));
   const meioPagamento = payload.pagamento?.meio ?? '17'; // 17 = PIX
@@ -346,7 +385,7 @@ export function buildNFeDocument(
           tpImp: 1, // 1 = DANFE Normal Retrato
           tpEmis: 1, // 1 = Emissão normal
           cDV: 0, // Reservado na posição exata do schema (preenchido por NFE_GerarXml)
-          tpAmb: 2, // 2 = Homologação (obrigatório na Fase 1)
+          tpAmb: config.ambiente, // 2 = Homologação | 1 = Produção (somente com NFE_ALLOW_PRODUCTION=true)
           finNFe: 1, // 1 = NF-e normal
           indFinal: 1, // 1 = Consumidor final
           indPres: 2, // 2 = Operação não presencial, pela Internet
@@ -365,7 +404,7 @@ export function buildNFeDocument(
         },
         dest: {
           CNPJCPF: destDoc,
-          xNome: HOMOLOGACAO_DEST_XNOME,
+          xNome: isHomologation ? HOMOLOGACAO_DEST_XNOME : payload.destinatario.nome,
           enderDest: destEnder as any,
           indIEDest,
           ...(destIe ? { IE: destIe } : {}),
@@ -404,7 +443,9 @@ export function buildNFeDocument(
         infAdic: {
           infCpl:
             payload.informacoesComplementares ||
-            'DOCUMENTO EMITIDO POR ME OU EPP OPTANTE PELO SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI. AMBIENTE DE HOMOLOGACAO.',
+            (isHomologation
+              ? 'DOCUMENTO EMITIDO POR ME OU EPP OPTANTE PELO SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI. AMBIENTE DE HOMOLOGACAO.'
+              : 'DOCUMENTO EMITIDO POR ME OU EPP OPTANTE PELO SIMPLES NACIONAL. NAO GERA DIREITO A CREDITO FISCAL DE IPI.'),
         },
       },
     },
@@ -417,7 +458,7 @@ export function buildNFeDocument(
  * Inicializa instância NFeWizard-io configurada exclusivamente para SEFAZ Homologação (tpAmb=2).
  */
 async function createWizard(config: NFeRuntimeConfig): Promise<NFeWizard> {
-  assertHomologationOnly(config.env);
+  assertNFeEnvironmentAllowed(config.env, process.env.NFE_ALLOW_PRODUCTION);
   fs.mkdirSync(config.outputDir, { recursive: true });
 
   // Silencia o logger interno do @nfewizard/shared para impedir o fallback do Winston
@@ -446,7 +487,7 @@ async function createWizard(config: NFeRuntimeConfig): Promise<NFeWizard> {
       CPFCNPJ: config.emitente.cnpj,
     },
     nfe: {
-      ambiente: 2, // Travado em Homologação na Fase 1
+      ambiente: config.ambiente,
       versaoDF: '4.00',
     },
     lib: {
@@ -556,7 +597,16 @@ export async function emitirNFeEngine(payload: EmitirNFePayload): Promise<Emitir
   }
 
   // Transmissão direta SOAP 1.2 com TLS mútuo (certificado A1) para a SEFAZ
-  const ret = await transmitirEnviNFe(xmlEnviNFe, config);
+  let ret;
+  try {
+    ret = await transmitirEnviNFe(xmlEnviNFe, config);
+  } catch (err: any) {
+    if (err?.code === 'SEFAZ_TIMEOUT') {
+      err.xmlAssinado = xmlAssinado;
+      err.chave44 = err.chave44 || nfes[0]?.chNFe;
+    }
+    throw err;
+  }
 
   if (ret.cStat !== '104' || !ret.infProt) {
     throw new Error(
@@ -679,7 +729,7 @@ export async function cancelarNFeEngine(
     evento: [
       {
         cOrgao: config.cUF,
-        tpAmb: 2,
+        tpAmb: config.ambiente,
         CNPJ: config.emitente.cnpj,
         chNFe: chave,
         dhEvento: formatSefazDateTime(new Date()),
@@ -725,7 +775,7 @@ export async function cartaCorrecaoEngine(
     evento: [
       {
         cOrgao: config.cUF,
-        tpAmb: 2,
+        tpAmb: config.ambiente,
         CNPJ: config.emitente.cnpj,
         chNFe: chave,
         dhEvento: formatSefazDateTime(new Date()),

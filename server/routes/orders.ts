@@ -5,6 +5,7 @@ import crypto from 'crypto';
 import { optionalAuth, requireAuth, requireAdmin, signGuestOrderToken, verifyGuestOrderToken, AuthRequest } from '../middleware/auth';
 import { calculateShippingCost } from '../services/shippingService';
 import { encryptPii } from '../utils/piiCrypto';
+import { getOrderDanfePdfBuffer } from '../services/nfe/orderNfeService';
 
 const router = Router();
 
@@ -1155,10 +1156,12 @@ router.get('/', requireAuth, async (req: AuthRequest, res: Response, next: NextF
         shippedAt: o.shippedAt ? o.shippedAt.toISOString() : null,
         deliveredAt: o.deliveredAt ? o.deliveredAt.toISOString() : null,
         couponCode: o.couponCode || null,
-        nfeKey44: o.nfeKey44 || null,
+        nfeKey44: o.nfeKey44 ? o.nfeKey44.trim() : null,
         nfeNumber: o.nfeNumber || null,
         nfeSeries: o.nfeSeries || null,
         nfeProtocol: o.nfeProtocol || null,
+        nfeStatus: o.nfeStatus || (o.nfeKey44 ? 'AUTORIZADA' : null),
+        danfeUrl: o.nfeKey44 ? `/api/orders/${o.id}/danfe` : null,
         labelPrintedAt: o.labelPrintedAt ? o.labelPrintedAt.toISOString() : null,
         trackingCode: o.trackingCode || o.packages?.[0]?.trackingCode || null,
         customerId: o.customerId || o.customer.id,
@@ -1281,10 +1284,12 @@ router.get('/:id', optionalAuth, async (req: AuthRequest, res: Response, next: N
         paidAt: order.paidAt ? order.paidAt.toISOString() : null,
         shippedAt: order.shippedAt ? order.shippedAt.toISOString() : null,
         deliveredAt: order.deliveredAt ? order.deliveredAt.toISOString() : null,
-        nfeKey44: order.nfeKey44 || null,
+        nfeKey44: order.nfeKey44 ? order.nfeKey44.trim() : null,
         nfeNumber: order.nfeNumber || null,
         nfeSeries: order.nfeSeries || null,
         nfeProtocol: order.nfeProtocol || null,
+        nfeStatus: order.nfeStatus || (order.nfeKey44 ? 'AUTORIZADA' : null),
+        danfeUrl: order.nfeKey44 ? `/api/orders/${order.id}/danfe` : null,
         address: order.address || null,
         customer: {
           id: order.customer.id,
@@ -1449,6 +1454,76 @@ router.put('/:id/status', requireAdmin, async (req: Request, res: Response, next
         success: false,
         error: 'NotFoundError',
         message: error.message || 'Pedido não encontrado.',
+      });
+    }
+    next(error);
+  }
+});
+
+/**
+ * A7. GET /api/orders/:id/danfe
+ * Download/visualização do DANFE PDF pelo cliente dono do pedido (somente quando nfeKey44 existir)
+ */
+router.get('/:id/danfe', optionalAuth, async (req: AuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    let order = await prisma.order.findUnique({
+      where: { id },
+      include: { customer: true },
+    });
+    if (!order) {
+      order = await prisma.order.findFirst({
+        where: { orderNumber: id },
+        include: { customer: true },
+      });
+    }
+    if (!order) {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: `Pedido ${id} não encontrado.`,
+      });
+    }
+
+    const guest = verifyGuestOrderToken(req);
+    const isAdmin = req.user?.role === 'ADMIN' || req.user?.role === 'SUPER_ADMIN';
+    const isOwner = Boolean(
+      req.user?.id &&
+      (order.userId
+        ? order.userId === req.user.id
+        : order.customer.email?.toLowerCase() === req.user.email.toLowerCase())
+    );
+    const isGuestOwner = Boolean(
+      guest && (guest.orderId === order.id || guest.orderNumber === order.orderNumber)
+    );
+
+    if (!isAdmin && !isOwner && !isGuestOwner) {
+      return res.status(req.user?.id ? 403 : 401).json({
+        success: false,
+        error: 'Forbidden',
+        message: 'Você não pode acessar a nota fiscal deste pedido.',
+      });
+    }
+
+    if (!order.nfeKey44) {
+      return res.status(404).json({
+        success: false,
+        error: 'NFeProcessing',
+        message: 'Nota fiscal em processamento para este pedido.',
+      });
+    }
+
+    const pdfBuffer = await getOrderDanfePdfBuffer(order);
+    const chave = order.nfeKey44.trim();
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="DANFE-${chave}.pdf"`);
+    return res.status(200).send(pdfBuffer);
+  } catch (error: any) {
+    if (error?.statusCode === 404) {
+      return res.status(404).json({
+        success: false,
+        error: error.name || 'DanfeNotFoundError',
+        message: error.message,
       });
     }
     next(error);

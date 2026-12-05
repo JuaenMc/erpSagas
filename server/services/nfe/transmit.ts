@@ -2,7 +2,12 @@ import fs from 'node:fs';
 import https from 'node:https';
 import { createRequire } from 'node:module';
 import { URL } from 'node:url';
-import { assertHomologationOnly, normalizeUf, type NFeRuntimeConfig } from './config';
+import {
+  assertNFeEnvironmentAllowed,
+  normalizeUf,
+  type NFeEnvironment,
+  type NFeRuntimeConfig,
+} from './config';
 
 const require = createRequire(import.meta.url);
 
@@ -64,16 +69,20 @@ const SOAP_ACTION_CONSULTA =
 
 /**
  * Mapa de webservices SEFAZ por UF e ambiente.
- * Fase 1: somente SP + homologação habilitados.
+ * Produção exige explicitamente NFE_ALLOW_PRODUCTION=true (verificado em assertNFeEnvironmentAllowed).
  */
 const SEFAZ_ENDPOINTS: Record<
   string,
-  Partial<Record<'homologation', { autorizacao: string; consulta: string }>>
+  Partial<Record<NFeEnvironment, { autorizacao: string; consulta: string }>>
 > = {
   SP: {
     homologation: {
       autorizacao: 'https://homologacao.nfe.fazenda.sp.gov.br/ws/nfeautorizacao4.asmx',
       consulta: 'https://homologacao.nfe.fazenda.sp.gov.br/ws/nfeconsultaprotocolo4.asmx',
+    },
+    production: {
+      autorizacao: 'https://nfe.fazenda.sp.gov.br/ws/nfeautorizacao4.asmx',
+      consulta: 'https://nfe.fazenda.sp.gov.br/ws/nfeconsultaprotocolo4.asmx',
     },
   },
 };
@@ -108,16 +117,16 @@ export interface RetConsSitNFeResult {
 export function resolveSefazEndpoint(
   uf: string,
   env: string,
-  service: 'autorizacao' | 'consulta'
+  service: 'autorizacao' | 'consulta',
+  allowProduction: string | undefined = process.env.NFE_ALLOW_PRODUCTION
 ): string {
-  assertHomologationOnly(env);
+  const { env: validatedEnv } = assertNFeEnvironmentAllowed(env, allowProduction);
   const normalizedUf = normalizeUf(uf);
   const ufMap = SEFAZ_ENDPOINTS[normalizedUf];
-  const url = ufMap?.homologation?.[service];
+  const url = ufMap?.[validatedEnv]?.[service];
   if (!url) {
     throw new Error(
-      `Webservice SEFAZ (${service}) não mapeado para UF="${normalizedUf}" em ambiente="${env}". ` +
-        `Na Fase 1 está habilitado apenas SP em homologação.`
+      `Webservice SEFAZ (${service}) não mapeado para UF="${normalizedUf}" em ambiente="${validatedEnv}".`
     );
   }
   return url;
@@ -275,9 +284,14 @@ function postSoap12(params: {
   chaveHint?: string;
   timeoutMs?: number;
 }): Promise<string> {
-  assertHomologationOnly(params.cfg.env);
-  if (params.cfg.ambiente !== 2) {
-    throw new Error('BLOQUEADO (Fase 1): ambiente diferente de 2 (Homologação).');
+  const { env: validatedEnv, ambiente } = assertNFeEnvironmentAllowed(
+    params.cfg.env,
+    process.env.NFE_ALLOW_PRODUCTION
+  );
+  if (params.cfg.ambiente !== ambiente) {
+    throw new Error(
+      `Inconsistência de ambiente NF-e: env="${validatedEnv}" exige ambiente=${ambiente}.`
+    );
   }
 
   const parsedUrl = new URL(params.url);
@@ -285,6 +299,20 @@ function postSoap12(params: {
   const { cert, key } = extractPemFromPfx(pfxBuffer, params.cfg.pfxPassword);
   const bodyBuffer = Buffer.from(params.envelope, 'utf8');
   const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  // Em produção: validação TLS estrita com cadeia ICP-Brasil obrigatória (certs/icp-brasil-chain.pem)
+  // Em homologação: rejectUnauthorized=false (cadeia ICP-Brasil fora do trust store padrão do Node)
+  let caChain: Buffer | undefined;
+  let rejectUnauthorized = false;
+  if (validatedEnv === 'production') {
+    if (!fs.existsSync(params.cfg.icpCaChainPath)) {
+      throw new Error(
+        `Cadeia ICP-Brasil obrigatória em produção não encontrada em "${params.cfg.icpCaChainPath}".`
+      );
+    }
+    caChain = fs.readFileSync(params.cfg.icpCaChainPath);
+    rejectUnauthorized = true;
+  }
 
   return new Promise<string>((resolve, reject) => {
     let settled = false;
@@ -298,8 +326,8 @@ function postSoap12(params: {
         method: 'POST',
         cert,
         key,
-        // TODO(Fase 2): carregar cadeia de CAs ICP-Brasil no trust store e definir rejectUnauthorized: true
-        rejectUnauthorized: params.cfg.env === 'homologation' ? false : true,
+        ...(caChain ? { ca: caChain } : {}),
+        rejectUnauthorized,
         headers: {
           'Content-Type': `application/soap+xml; charset=utf-8; action="${params.soapAction}"`,
           'Content-Length': bodyBuffer.length,
@@ -339,11 +367,14 @@ function postSoap12(params: {
       console.error(
         `[SEFAZ Timeout] Tempo limite de ${timeoutMs}ms excedido em ${parsedUrl.hostname}${parsedUrl.pathname}. NÃO reenvie cegamente.${chaveMsg}`
       );
-      reject(
-        new Error(
-          `Timeout (${timeoutMs}ms) ao comunicar com SEFAZ. NÃO reenvie automaticamente.${chaveMsg}`
-        )
+      const timeoutErr: any = new Error(
+        `Timeout (${timeoutMs}ms) ao comunicar com SEFAZ. NÃO reenvie automaticamente.${chaveMsg}`
       );
+      timeoutErr.code = 'SEFAZ_TIMEOUT';
+      if (params.chaveHint) {
+        timeoutErr.chave44 = params.chaveHint;
+      }
+      reject(timeoutErr);
     });
 
     req.on('error', (err) => {
@@ -365,7 +396,7 @@ export async function transmitirEnviNFe(
   xmlEnviNFe: string,
   cfg: NFeRuntimeConfig
 ): Promise<RetEnviNFeResult> {
-  assertHomologationOnly(cfg.env);
+  assertNFeEnvironmentAllowed(cfg.env, process.env.NFE_ALLOW_PRODUCTION);
   const url = resolveSefazEndpoint(cfg.emitente.endereco.uf, cfg.env, 'autorizacao');
   const envelope = buildAutorizacaoSoapEnvelope(xmlEnviNFe);
   const chaveHint = xmlEnviNFe.match(/Id="NFe(\d{44})"/)?.[1];
@@ -389,11 +420,11 @@ export async function consultarSitNFeSoap(
   chave44: string,
   cfg: NFeRuntimeConfig
 ): Promise<RetConsSitNFeResult> {
-  assertHomologationOnly(cfg.env);
+  const { ambiente } = assertNFeEnvironmentAllowed(cfg.env, process.env.NFE_ALLOW_PRODUCTION);
   const url = resolveSefazEndpoint(cfg.emitente.endereco.uf, cfg.env, 'consulta');
   const xmlConsSitNFe =
     `<consSitNFe xmlns="http://www.portalfiscal.inf.br/nfe" versao="4.00">` +
-    `<tpAmb>2</tpAmb>` +
+    `<tpAmb>${ambiente}</tpAmb>` +
     `<xServ>CONSULTAR</xServ>` +
     `<chNFe>${chave44}</chNFe>` +
     `</consSitNFe>`;

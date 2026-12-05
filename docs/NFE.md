@@ -109,18 +109,57 @@ O certificado e-CNPJ A1 tem validade de **12 meses**. Configure um alerta para r
 
 ---
 
-## 5. Como Virar para Produção (Fase 2 — Futuro)
+## 5. Fase 2 — Integração ERP, Etiqueta 100×150, Backup Drive e Go-Live em Produção
+
+### 5.1 Endpoints Fiscais e de Expedição (ERP Admin + Loja)
+
+| Rota | Auth | Finalidade |
+| :--- | :--- | :--- |
+| `POST /api/admin/orders/:id/emit-nfe` | JWT Admin | Monta `EmitirNFePayload` a partir do Neon, transmite à SEFAZ, grava `nfeKey44`/`nfeProtocol`/`nfeXml`/`nfeDanfeBase64`, audita em `AuditLog` e dispara backup Drive assíncrono. Retorna `409` se já emitida. |
+| `GET /api/admin/orders/:id/nfe.xml` | JWT Admin | Download do XML autorizado (`<chave44>.xml`). |
+| `GET /api/admin/orders/:id/nfe.pdf` | JWT Admin | Visualização/download do DANFE PDF. |
+| `GET /api/admin/orders/:id/label.zpl` | JWT Admin | Etiqueta única 100×150mm (800×1200 dots @203dpi, Zona A ~105mm + Zona B ~45mm em ZPL nativo com Code128 + QR; fallback 2ª etiqueta se Zona A > 840 dots). |
+| `GET /api/admin/orders/:id/label.pdf` | JWT Admin | Etiqueta única 100×150mm em PDF (fallback 2ª página se Zona A > 105mm). |
+| `GET /api/orders/:id/danfe` | Cliente dono / Guest Token / Admin | Download do DANFE real na loja `sagas.moda` (somente quando `nfeKey44` existir; retorna `404` antes disso). |
+
+### 5.2 Backup Fiscal de 5 Anos no Google Drive (Grátis)
+
+O serviço `server/services/nfe/backupDrive.ts` envia `<chave44>.xml` e `<chave44>-danfe.pdf` de forma assíncrona (com fila de retry simples; nunca bloqueia a emissão se o Drive falhar) e grava `driveFileId` e `driveDanfeFileId` no `Order`:
+
+1. No Google Cloud Console, crie uma **Service Account** e gere a chave JSON.
+2. Ative a **Google Drive API** no projeto.
+3. No Google Drive, crie uma pasta (ex: `SAGAS-NFE-BACKUP-5ANOS`) e compartilhe como **Editor** com o `client_email` da Service Account.
+4. Configure no ambiente do servidor:
+   - `GOOGLE_SERVICE_ACCOUNT_JSON` (conteúdo JSON da Service Account ou caminho para o arquivo `.json` fora do Git)
+   - `DRIVE_FOLDER_ID` (ID da pasta compartilhada)
+
+### 5.3 Download da Cadeia de Certificados ICP-Brasil (`certs/icp-brasil-chain.pem`)
+
+Em **produção** (`NFE_ENV=production`), `transmit.ts` exige `rejectUnauthorized: true` e carrega a cadeia ICP-Brasil a partir de `certs/icp-brasil-chain.pem` (ou `NFE_ICP_CA_PATH`). Para gerar o arquivo antes do go-live:
+
+```bash
+mkdir -p certs
+# Baixe a cadeia oficial AC Raiz Brasileira v5 + intermediárias da SEFAZ-SP no repositório oficial do ITI:
+# https://www.gov.br/iti/pt-br/assuntos/repositorio/cadeias-da-icp-brasil
+# Converta .crt/.cer (DER) para PEM se necessário e concatene em ordem (intermediárias + raiz):
+#   openssl x509 -inform DER -in ac_intermediaria.crt -outform PEM >> certs/icp-brasil-chain.pem
+#   openssl x509 -inform DER -in ac_raiz_v5.crt       -outform PEM >> certs/icp-brasil-chain.pem
+```
 
 > [!IMPORTANT]
-> **Não execute estes passos na Fase 1.** A promoção para produção exige credenciamento prévio na SEFAZ da UF e implementação dos controles da Fase 2.
+> Nunca versionar `.pfx` ou senhas em `certs/`. Apenas certificados **públicos** de Autoridades Certificadoras (`icp-brasil-chain.pem`) podem ficar em `certs/`.
 
-Checklist obrigatório antes de habilitar produção:
-1. **Credenciamento SEFAZ:** Confirmar habilitação do CNPJ + Inscrição Estadual para emissão de NF-e modelo 55 em ambiente de Produção na SEFAZ da UF emissora.
-2. **Controle Sequencial de Numeração (`nNF`):** Implementar sequência atômica/transacional no banco Neon PostgreSQL (evitando rejeição de duplicidade e saltos sem inutilização).
-3. **Liberação Controlada do Guard:** Atualizar `config.ts` e `engine.ts` para aceitar `NFE_ENV=production` (`tpAmb = 1`) somente mediante confirmação explícita de configuração e persistência em `Order` (`nfeKey44`, `nfeNumber`, `nfeProtocol`).
-4. **Guarda Legal de XMLs (5 anos):** Implementar backup automático dos XMLs autorizados (`nfeProc`) e eventos (cancelamento/CC-e) em armazenamento durável (ex: Google Drive / Object Storage) conforme obrigação fiscal.
-5. **Integração ERP & Logística (Fase 2):** Expor endpoint autenticado no ERP (`requireAdmin`), botão de emissão no painel administrativo e vinculação do DANFE / chave na etiqueta 100×150.
-6. **Remoção do nome de homologação:** Em produção (`tpAmb = 1`), usar o `destinatario.nome` real do pedido e descrição real de cada item (`item.descricao`), removendo as literais obrigatórias de homologação.
+### 5.4 Checklist Obrigatório de Go-Live para Produção
+
+A virada para produção é **travada em runtime**: `NFE_ENV="production"` só é aceito quando **`NFE_ALLOW_PRODUCTION="true"`** também está definido explicitamente. Antes de ativar ambas as variáveis, conclua todos os itens abaixo:
+
+- [ ] **Validação contábil:** Contador validou **CRT** (`4` MEI conforme NT 2024.001 ou `1` Simples Nacional), **CFOP** (`5102` interna / `6102` interestadual), **CSOSN** (`102`/`103`) e **NCM** de todos os produtos cadastrados.
+- [ ] **Credenciamento SEFAZ:** CNPJ + Inscrição Estadual habilitados para emissão de NF-e modelo 55 em **Produção** na SEFAZ-SP.
+- [ ] **Certificado A1 renovado + senha nova:** Novo `.pfx` instalado fora do repositório (`NFE_PFX_PATH`) e senha rotacionada (`NFE_PASSWORD`) nos secrets do servidor (nunca no Git).
+- [ ] **Cadeia ICP-Brasil instalada:** Arquivo `certs/icp-brasil-chain.pem` presente e validado (TLS `rejectUnauthorized: true`).
+- [ ] **Backup 5 anos testado:** `GOOGLE_SERVICE_ACCOUNT_JSON` + `DRIVE_FOLDER_ID` validados com upload bem-sucedido de XML + DANFE e gravação de `driveFileId` no Neon.
+- [ ] **Ativação controlada:** Definir `NFE_ENV="production"` e `NFE_ALLOW_PRODUCTION="true"`.
+- [ ] **Teste piloto real:** Emitir **1 NF-e real de valor baixo** (ex: R$ 1,00–R$ 5,00), consultar a chave de 44 dígitos no Portal Nacional da NF-e, verificar o DANFE sem marca de homologação e cancelar a nota teste dentro do prazo legal (24h em SP) se aplicável.
 
 ---
 

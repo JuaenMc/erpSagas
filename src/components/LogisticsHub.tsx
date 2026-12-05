@@ -10,6 +10,10 @@ import {
   Loader2,
   AlertTriangle,
   CreditCard,
+  FileText,
+  Download,
+  RefreshCw,
+  XCircle,
 } from 'lucide-react';
 import { Order, DeliveryStatus } from '../types';
 import { generateZpl10x15, ThermalLabelData } from '../logic/combo-engine';
@@ -33,8 +37,87 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
   const [statusInput, setStatusInput] = useState<string>('PENDING_PAYMENT');
   const [trackingInput, setTrackingInput] = useState<string>('');
   const [savingOrderId, setSavingOrderId] = useState<string | null>(null);
+  const [emittingNfeOrderId, setEmittingNfeOrderId] = useState<string | null>(null);
+  const [downloadingDocKey, setDownloadingDocKey] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
   const [printQueue, setPrintQueue] = useState<Order[]>([]);
+
+  const canEmitNfe = (order: Order): boolean => {
+    if (order.nfeKey && order.nfeKey.trim().length === 44) return false;
+    const pStatus = String(order.paymentStatus || '').toUpperCase();
+    return pStatus === 'APPROVED' || pStatus === 'PAID';
+  };
+
+  const handleEmitNfe = async (order: Order) => {
+    if (!canEmitNfe(order)) return;
+    try {
+      setEmittingNfeOrderId(order.id);
+      const res = await apiClient.post<any>(`/api/admin/orders/${order.id}/emit-nfe`, {});
+      const data = res?.data;
+      const updatedOrder: Order = {
+        ...order,
+        nfeKey: data?.nfeKey44 || order.nfeKey,
+        nfeNumber: data?.nfeNumber || order.nfeNumber,
+        nfeSeries: data?.nfeSeries || order.nfeSeries || '1',
+        nfeProtocol: data?.nfeProtocol || order.nfeProtocol,
+        nfeStatus: 'AUTORIZADA',
+        nfeError: null,
+        nfeEmittedAt: data?.nfeEmittedAt || new Date().toISOString(),
+      };
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
+      if (selectedOrder?.id === order.id) {
+        setSelectedOrder(updatedOrder);
+      }
+      setOrderNotice(
+        `NF-e nº ${updatedOrder.nfeNumber} autorizada (Chave ${String(updatedOrder.nfeKey || '').slice(0, 12)}...).`
+      );
+      setTimeout(() => setOrderNotice(null), 5000);
+    } catch (err: any) {
+      const reason = err?.message || 'Falha ao emitir NF-e na SEFAZ.';
+      const rejectedOrder: Order = {
+        ...order,
+        nfeStatus: err?.status === 409 ? order.nfeStatus : 'REJEITADA',
+        nfeError: err?.status === 409 ? order.nfeError : reason,
+      };
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? rejectedOrder : o)));
+      if (selectedOrder?.id === order.id) {
+        setSelectedOrder(rejectedOrder);
+      }
+      setOrderNotice(`NF-e rejeitada: ${reason}`);
+      setTimeout(() => setOrderNotice(null), 6000);
+    } finally {
+      setEmittingNfeOrderId(null);
+    }
+  };
+
+  const handleOpenOrDownloadAdminFile = async (
+    endpoint: string,
+    filename: string,
+    mode: 'open' | 'download',
+    key: string
+  ) => {
+    try {
+      setDownloadingDocKey(key);
+      const blob = await apiClient.downloadBlob(endpoint);
+      const blobUrl = URL.createObjectURL(blob);
+      if (mode === 'open') {
+        window.open(blobUrl, '_blank', 'noopener,noreferrer');
+      } else {
+        const a = document.createElement('a');
+        a.href = blobUrl;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+    } catch (err: any) {
+      setOrderNotice(`Erro ao baixar arquivo: ${err?.message || 'Falha na API'}`);
+      setTimeout(() => setOrderNotice(null), 4000);
+    } finally {
+      setDownloadingDocKey(null);
+    }
+  };
 
   const getOrderBackendStatus = (order: Order): string =>
     order.backendStatus ||
@@ -265,6 +348,10 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
 
   const getLabelData = (order: Order): ThermalLabelData => {
     const itemsSummary = (order.items || []).map((i) => `${i.quantity}x ${i.sku}`).join(', ');
+    const totalItemsCount = (order.items || []).reduce(
+      (sum, i) => sum + Number(i.quantity || 1),
+      0
+    );
     const addr = order.shippingAddress;
 
     return {
@@ -284,6 +371,12 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
       packageWeightGrams: 420,
       itemsSummary,
       declarationValue: Number(order.total || 0),
+      totalItemsCount,
+      nfeKey44: order.nfeKey || order.invoice?.chaveAcesso || null,
+      nfeNumber: order.nfeNumber || (order.invoice?.numeroNfe ? String(order.invoice.numeroNfe) : null),
+      nfeSeries: order.nfeSeries || (order.invoice?.serie ? String(order.invoice.serie) : '1'),
+      nfeProtocol: order.nfeProtocol || order.invoice?.protocoloAutorizacao || null,
+      nfeEmittedAt: order.nfeEmittedAt || order.createdAt,
     };
   };
 
@@ -530,6 +623,25 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                               <CreditCard className="w-3 h-3" />
                               {paymentMethodLabel} • {paymentStatusLabel}
                             </span>
+                            {order.nfeKey ? (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-emerald-100 text-emerald-800 border-emerald-300">
+                                <FileText className="w-3 h-3" />
+                                NF-e #{order.nfeNumber || 'OK'} Autorizada
+                              </span>
+                            ) : order.nfeStatus === 'REJEITADA' ? (
+                              <span
+                                className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-rose-100 text-rose-800 border-rose-300"
+                                title={order.nfeError || 'Rejeitada pela SEFAZ'}
+                              >
+                                <XCircle className="w-3 h-3" />
+                                NF-e Rejeitada
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full border bg-amber-50 text-amber-800 border-amber-200">
+                                <FileText className="w-3 h-3" />
+                                NF-e Pendente
+                              </span>
+                            )}
                           </div>
 
                           <p className="text-xs text-stone-700 font-semibold mt-1">
@@ -690,6 +802,123 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
               </button>
             </div>
 
+            {/* Card Fiscal — Emissão NF-e SEFAZ (Fase 2) */}
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-3">
+              <div className="flex items-center justify-between pb-2 border-b border-stone-200">
+                <div className="flex items-center gap-2">
+                  <FileText className="w-4 h-4 text-[#E4602C]" />
+                  <h3 className="font-bold text-stone-900 text-sm">
+                    Nota Fiscal Eletrônica (NF-e)
+                  </h3>
+                </div>
+                {selectedOrder.nfeKey ? (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full bg-emerald-100 text-emerald-800 border border-emerald-300">
+                    <CheckCircle2 className="w-3 h-3" />
+                    Autorizada #{selectedOrder.nfeNumber || '-'}
+                  </span>
+                ) : selectedOrder.nfeStatus === 'REJEITADA' ? (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full bg-rose-100 text-rose-800 border border-rose-300">
+                    <XCircle className="w-3 h-3" />
+                    Rejeitada
+                  </span>
+                ) : (
+                  <span className="inline-flex items-center gap-1 text-[10px] font-extrabold px-2.5 py-0.5 rounded-full bg-amber-50 text-amber-800 border border-amber-200">
+                    Pendente
+                  </span>
+                )}
+              </div>
+
+              {selectedOrder.nfeKey ? (
+                <div className="space-y-2 text-xs">
+                  <div className="p-2.5 rounded-xl bg-emerald-50/70 border border-emerald-200 space-y-1">
+                    <div className="font-mono text-[10px] font-bold text-emerald-950 break-all">
+                      CHAVE 44: {selectedOrder.nfeKey}
+                    </div>
+                    <div className="text-[11px] text-emerald-900 flex flex-wrap gap-x-3 gap-y-0.5">
+                      <span>NF-e nº <strong>{selectedOrder.nfeNumber || '-'}</strong></span>
+                      <span>Série <strong>{selectedOrder.nfeSeries || '1'}</strong></span>
+                      {selectedOrder.nfeProtocol && (
+                        <span>Prot: <strong className="font-mono">{selectedOrder.nfeProtocol}</strong></span>
+                      )}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={downloadingDocKey === `pdf-${selectedOrder.id}`}
+                      onClick={() =>
+                        handleOpenOrDownloadAdminFile(
+                          `/api/admin/orders/${selectedOrder.id}/nfe.pdf`,
+                          `DANFE-${selectedOrder.nfeKey}.pdf`,
+                          'open',
+                          `pdf-${selectedOrder.id}`
+                        )
+                      }
+                      className="flex-1 py-2 rounded-xl bg-[#E4602C] hover:bg-[#cf5322] text-white font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      <span>Ver DANFE</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={downloadingDocKey === `xml-${selectedOrder.id}`}
+                      onClick={() =>
+                        handleOpenOrDownloadAdminFile(
+                          `/api/admin/orders/${selectedOrder.id}/nfe.xml`,
+                          `${selectedOrder.nfeKey}.xml`,
+                          'download',
+                          `xml-${selectedOrder.id}`
+                        )
+                      }
+                      className="flex-1 py-2 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-800 font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      <span>Baixar XML</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5 text-xs">
+                  {selectedOrder.nfeStatus === 'REJEITADA' && selectedOrder.nfeError && (
+                    <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-900 text-[11px] font-semibold">
+                      <span className="font-extrabold block mb-0.5">Motivo SEFAZ:</span>
+                      {selectedOrder.nfeError}
+                    </div>
+                  )}
+
+                  {!canEmitNfe(selectedOrder) && (
+                    <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded-xl p-2.5 font-semibold">
+                      Emissão liberada somente para pedidos com pagamento aprovado (APPROVED/PAID).
+                    </p>
+                  )}
+
+                  <button
+                    type="button"
+                    disabled={!canEmitNfe(selectedOrder) || emittingNfeOrderId === selectedOrder.id}
+                    onClick={() => handleEmitNfe(selectedOrder)}
+                    className="w-full py-2.5 rounded-xl bg-[#E4602C] hover:bg-[#cf5322] text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    {emittingNfeOrderId === selectedOrder.id ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Transmitindo à SEFAZ...</span>
+                      </>
+                    ) : selectedOrder.nfeStatus === 'REJEITADA' ? (
+                      <>
+                        <RefreshCw className="w-4 h-4" />
+                        <span>Tentar novamente</span>
+                      </>
+                    ) : (
+                      <>
+                        <FileText className="w-4 h-4" />
+                        <span>Emitir NF-e</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
+            </div>
+
             {/* Visualizador de Etiqueta Térmica 10x15cm + DANFE Resumido */}
             <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-4 flex flex-col justify-between">
               <div>
@@ -750,7 +979,7 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                 </div>
               )}
 
-              <div className="pt-3 border-t border-stone-200 flex items-center gap-2">
+              <div className="pt-3 border-t border-stone-200 flex flex-wrap items-center gap-2">
                 <button
                   onClick={() => handlePrintSingle(selectedOrder)}
                   disabled={!isOrderPaidForDispatch(selectedOrder)}
@@ -760,9 +989,35 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                   <span>Imprimir Etiqueta 10x15 + DANFE</span>
                 </button>
                 <button
-                  onClick={handleCopyZpl}
-                  disabled={!isOrderPaidForDispatch(selectedOrder)}
+                  type="button"
+                  disabled={!isOrderPaidForDispatch(selectedOrder) || downloadingDocKey === `lpdf-${selectedOrder.id}`}
+                  onClick={() =>
+                    handleOpenOrDownloadAdminFile(
+                      `/api/admin/orders/${selectedOrder.id}/label.pdf`,
+                      `etiqueta-100x150-${selectedOrder.orderNumber}.pdf`,
+                      'open',
+                      `lpdf-${selectedOrder.id}`
+                    )
+                  }
                   className="px-3 py-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  title="Baixar Etiqueta 100x150 PDF"
+                >
+                  <Download className="w-4 h-4" />
+                  <span>PDF</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!isOrderPaidForDispatch(selectedOrder) || downloadingDocKey === `lzpl-${selectedOrder.id}`}
+                  onClick={() =>
+                    handleOpenOrDownloadAdminFile(
+                      `/api/admin/orders/${selectedOrder.id}/label.zpl`,
+                      `etiqueta-100x150-${selectedOrder.orderNumber}.zpl`,
+                      'download',
+                      `lzpl-${selectedOrder.id}`
+                    )
+                  }
+                  className="px-3 py-2.5 rounded-xl bg-stone-100 hover:bg-stone-200 text-stone-700 font-bold text-xs flex items-center gap-1.5 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                  title="Baixar arquivo ZPL 100x150"
                 >
                   <Copy className="w-4 h-4" />
                   <span>ZPL</span>

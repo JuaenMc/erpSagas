@@ -90,6 +90,20 @@ export const apiClient = {
     }),
   delete: <T>(endpoint: string, options?: RequestInit) =>
     request<T>(endpoint, { ...options, method: 'DELETE' }),
+  downloadBlob: async (endpoint: string): Promise<Blob> => {
+    const url = buildApiUrl(endpoint);
+    const token = getAdminToken();
+    const headers = new Headers();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+    const response = await fetch(url, { method: 'GET', headers });
+    if (!response.ok) {
+      const json = await response.json().catch(() => null);
+      throw new Error(json?.message || json?.error || `Erro HTTP ${response.status}`);
+    }
+    return response.blob();
+  },
 };
 
 export default apiClient;
