@@ -10,6 +10,12 @@ import {
   type NFeRuntimeConfig,
 } from '../config';
 import { buildNFeDocument, gerarDanfePdfFromData } from '../engine';
+import {
+  buildAutorizacaoSoapEnvelope,
+  parseRetConsSitNFe,
+  parseRetEnviNFe,
+  resolveSefazEndpoint,
+} from '../transmit';
 import type { EmitirNFePayload } from '../types';
 
 function makeFakeConfig(overrides?: Partial<NFeRuntimeConfig>): NFeRuntimeConfig {
@@ -202,5 +208,64 @@ describe('Motor NF-e Fase 1 — Homologação e Adaptador Isolado', () => {
     expect(pdfBuffer.length).toBeGreaterThan(2000);
     expect(pdfBuffer.subarray(0, 5).toString('ascii')).toBe('%PDF-');
     expect(danfePdfBase64.length).toBeGreaterThan(2000);
+  });
+
+  it('monta envelope SOAP 1.2 sem declaracao <?xml?> e resolve endpoint SP homologacao', () => {
+    expect(resolveSefazEndpoint('SP', 'homologation', 'autorizacao')).toBe(
+      'https://homologacao.nfe.fazenda.sp.gov.br/ws/nfeautorizacao4.asmx'
+    );
+    expect(() => resolveSefazEndpoint('SP', 'production', 'autorizacao')).toThrow(/BLOQUEADO/i);
+
+    const envelope = buildAutorizacaoSoapEnvelope(
+      '<?xml version="1.0" encoding="UTF-8"?><enviNFe versao="4.00"><idLote>1</idLote></enviNFe>'
+    );
+    expect(envelope).not.toContain('<?xml');
+    expect(envelope).toContain('xmlns:soap12="http://www.w3.org/2003/05/soap-envelope"');
+    expect(envelope).toContain(
+      '<nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeAutorizacao4"><enviNFe'
+    );
+  });
+
+  it('faz parse tolerante de retEnviNFe (cStat 104 + infProt 100) e retConsSitNFe', () => {
+    const soapAutorizado = `<?xml version="1.0" encoding="utf-8"?>
+      <soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope">
+        <soap:Body>
+          <nfeResultMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeAutorizacao4">
+            <retEnviNFe versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe">
+              <tpAmb>2</tpAmb>
+              <verAplic>SP_NFE_PL009_V4</verAplic>
+              <cStat>104</cStat>
+              <xMotivo>Lote processado</xMotivo>
+              <cUF>35</cUF>
+              <dhRecbto>2026-12-05T01:50:00-03:00</dhRecbto>
+              <protNFe versao="4.00">
+                <infProt Id="ID135260000012345">
+                  <tpAmb>2</tpAmb>
+                  <verAplic>SP_NFE_PL009_V4</verAplic>
+                  <chNFe>35261211222333000181550010000010011472918361</chNFe>
+                  <dhRecbto>2026-12-05T01:50:01-03:00</dhRecbto>
+                  <nProt>135260000012345</nProt>
+                  <digVal>abc123==</digVal>
+                  <cStat>100</cStat>
+                  <xMotivo>Autorizado o uso da NF-e</xMotivo>
+                </infProt>
+              </protNFe>
+            </retEnviNFe>
+          </nfeResultMsg>
+        </soap:Body>
+      </soap:Envelope>`;
+
+    const parsed = parseRetEnviNFe(soapAutorizado);
+    expect(parsed.cStat).toBe('104');
+    expect(parsed.xMotivo).toBe('Lote processado');
+    expect(parsed.infProt?.cStat).toBe('100');
+    expect(parsed.infProt?.chNFe).toBe('35261211222333000181550010000010011472918361');
+    expect(parsed.infProt?.nProt).toBe('135260000012345');
+    expect(parsed.infProt?.digVal).toBe('abc123==');
+
+    const soapConsulta = `<soap:Envelope xmlns:soap="http://www.w3.org/2003/05/soap-envelope"><soap:Body><nfeResultMsg><retConsSitNFe versao="4.00"><tpAmb>2</tpAmb><cStat>100</cStat><xMotivo>Autorizado o uso da NF-e</xMotivo><chNFe>35261211222333000181550010000010011472918361</chNFe><protNFe versao="4.00"><infProt><nProt>135260000012345</nProt><cStat>100</cStat><xMotivo>Autorizado o uso da NF-e</xMotivo><chNFe>35261211222333000181550010000010011472918361</chNFe></infProt></protNFe></retConsSitNFe></nfeResultMsg></soap:Body></soap:Envelope>`;
+    const parsedCons = parseRetConsSitNFe(soapConsulta);
+    expect(parsedCons.cStat).toBe('100');
+    expect(parsedCons.infProt?.nProt).toBe('135260000012345');
   });
 });

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import NFeWizard from 'nfewizard-io';
 import { NFE_GerarDanfe } from '@nfewizard/danfe';
+import { logger as nfeWizardLogger } from '@nfewizard/shared';
 import type {
   Cancelamento,
   CartaDeCorrecao,
@@ -19,6 +20,7 @@ import {
   resolveCsosn,
   type NFeRuntimeConfig,
 } from './config';
+import { consultarSitNFeSoap, transmitirEnviNFe } from './transmit';
 import type {
   CancelarNFeResult,
   CartaCorrecaoResult,
@@ -236,17 +238,17 @@ export function buildNFeDocument(
         PIS: {
           PISOutr: {
             CST: '99',
-            vBC: 0,
-            pPIS: 0,
-            vPIS: 0,
+            vBC: '0.00' as any,
+            pPIS: '0.00' as any,
+            vPIS: '0.00' as any,
           },
         },
         COFINS: {
           COFINSOutr: {
             CST: '99',
-            vBC: 0,
-            pCOFINS: 0,
-            vCOFINS: 0,
+            vBC: '0.00' as any,
+            pCOFINS: '0.00' as any,
+            vCOFINS: '0.00' as any,
           },
         },
       },
@@ -330,7 +332,6 @@ export function buildNFeDocument(
     indSinc: 1,
     NFe: {
       infNFe: {
-        versao: '4.00',
         ide: {
           cUF: config.cUF,
           cNF: generateSafeCnf(nNF),
@@ -344,6 +345,7 @@ export function buildNFeDocument(
           cMunFG: config.emitente.endereco.codigoMunicipio,
           tpImp: 1, // 1 = DANFE Normal Retrato
           tpEmis: 1, // 1 = Emissão normal
+          cDV: 0, // Reservado na posição exata do schema (preenchido por NFE_GerarXml)
           tpAmb: 2, // 2 = Homologação (obrigatório na Fase 1)
           finNFe: 1, // 1 = NF-e normal
           indFinal: 1, // 1 = Consumidor final
@@ -417,6 +419,17 @@ export function buildNFeDocument(
 async function createWizard(config: NFeRuntimeConfig): Promise<NFeWizard> {
   assertHomologationOnly(config.env);
   fs.mkdirSync(config.outputDir, { recursive: true });
+
+  // Silencia o logger interno do @nfewizard/shared para impedir o fallback do Winston
+  // (que despeja JSON bruto no stdout quando não há transports, expondo senhaCertificado)
+  const internalLogger = nfeWizardLogger as unknown as {
+    isInitialized?: boolean;
+    logger?: { silent?: boolean };
+  };
+  internalLogger.isInitialized = true;
+  if (internalLogger.logger) {
+    internalLogger.logger.silent = true;
+  }
 
   const wizardConfig: NFeWizardProps = {
     dfe: {
@@ -535,40 +548,43 @@ export async function emitirNFeEngine(payload: EmitirNFePayload): Promise<Emitir
   const nfeDoc = buildNFeDocument(payload, config);
   const wizard = await createWizard(config);
 
-  const xmls = await wizard.NFE_Autorizacao(nfeDoc);
-  const first = Array.isArray(xmls) ? xmls[0] : xmls;
-
-  if (!first || !first.protNFe?.infProt) {
-    throw new Error('SEFAZ não retornou protocolo de autorização (protNFe.infProt ausente).');
+  // Gera e assina o XML via NFeWizard-io sem passar pelo pré-validador de schema bugado da v3.0.0
+  const { xmlEnviNFe, nfes } = await wizard.NFE_GerarXml(nfeDoc);
+  const xmlAssinado = nfes?.[0]?.xmlAssinado;
+  if (!xmlEnviNFe || !xmlAssinado) {
+    throw new Error('Falha ao gerar/assinar XML da NF-e via NFE_GerarXml.');
   }
 
-  const infProt = first.protNFe.infProt;
+  // Transmissão direta SOAP 1.2 com TLS mútuo (certificado A1) para a SEFAZ
+  const ret = await transmitirEnviNFe(xmlEnviNFe, config);
+
+  if (ret.cStat !== '104' || !ret.infProt) {
+    throw new Error(
+      `Lote NF-e não processado pela SEFAZ (cStat=${ret.cStat || 'desconhecido'}): ${ret.xMotivo || 'sem motivo'}`
+    );
+  }
+
+  const infProt = ret.infProt;
   const cStat = String(infProt.cStat ?? '');
   const xMotivo = String(infProt.xMotivo ?? '');
-  const chave44 = validateChave44(String(infProt.chNFe ?? ''));
   const protocolo = String(infProt.nProt ?? '');
 
   if (cStat !== '100' || !protocolo) {
     throw new Error(`NF-e não autorizada pela SEFAZ (cStat=${cStat}): ${xMotivo}`);
   }
 
-  // Localiza XML autorizado (nfeProc) salvo pela lib ou constrói a partir do XML assinado + protocolo
-  const savedXmlPath = path.join(config.outputDir, `${chave44}.xml`);
-  let xml: string;
-  if (fs.existsSync(savedXmlPath)) {
-    xml = fs.readFileSync(savedXmlPath, 'utf8');
-  } else {
-    xml = buildFallbackNfeProcXml(String(first.xmlAssinado || ''), infProt);
-    fs.writeFileSync(savedXmlPath, xml, 'utf8');
-  }
+  const chave44 = validateChave44(String(infProt.chNFe ?? nfes[0]?.chNFe ?? ''));
 
-  // Gera DANFE via pacote oficial @nfewizard/danfe
+  // Monta XML autorizado completo (nfeProc) e persiste em tmp/nfe-teste/
+  const xml = buildFallbackNfeProcXml(xmlAssinado, infProt);
+  const savedXmlPath = path.join(config.outputDir, `${chave44}.xml`);
+  fs.mkdirSync(config.outputDir, { recursive: true });
+  fs.writeFileSync(savedXmlPath, xml, 'utf8');
+
+  // Gera DANFE via pacote oficial @nfewizard/danfe diretamente a partir do XML autorizado (nfeProc)
   const danfePath = path.join(config.outputDir, `${chave44}-danfe.pdf`);
   const { danfePdfBase64 } = await gerarDanfePdfFromData({
-    data: {
-      NFe: first.NFe,
-      protNFe: first.protNFe,
-    },
+    data: xml,
     chave44,
     outputPath: danfePath,
   });
@@ -586,28 +602,54 @@ export async function consultarNFeEngine(chave44: string): Promise<ConsultaNFeSt
   const config = loadNFeConfig();
   const wizard = await createWizard(config);
 
-  const response: any = await wizard.NFE_ConsultaProtocolo(chave);
-  const retCons = response?.data?.retConsSitNFe ?? response?.retConsSitNFe ?? response?.data ?? response;
-  const infProt = retCons?.protNFe?.infProt;
+  try {
+    const response: any = await wizard.NFE_ConsultaProtocolo(chave);
+    const retCons =
+      response?.data?.retConsSitNFe ?? response?.retConsSitNFe ?? response?.data ?? response;
+    const infProt = retCons?.protNFe?.infProt;
 
-  const cStat = String(retCons?.cStat ?? infProt?.cStat ?? '');
-  const xMotivo = String(retCons?.xMotivo ?? response?.xMotivo ?? infProt?.xMotivo ?? '');
-  const protocolo = infProt?.nProt ? String(infProt.nProt) : undefined;
-  const dataRecebimento = infProt?.dhRecbto
-    ? String(infProt.dhRecbto)
-    : retCons?.dhRecbto
-      ? String(retCons.dhRecbto)
-      : undefined;
+    const cStat = String(retCons?.cStat ?? infProt?.cStat ?? '');
+    const xMotivo = String(retCons?.xMotivo ?? response?.xMotivo ?? infProt?.xMotivo ?? '');
+    const protocolo = infProt?.nProt ? String(infProt.nProt) : undefined;
+    const dataRecebimento = infProt?.dhRecbto
+      ? String(infProt.dhRecbto)
+      : retCons?.dhRecbto
+        ? String(retCons.dhRecbto)
+        : undefined;
 
-  return {
-    chave44: chave,
-    cStat,
-    xMotivo,
-    protocolo,
-    autorizado: cStat === '100' || cStat === '150',
-    cancelado: cStat === '101' || cStat === '151' || cStat === '155',
-    dataRecebimento,
-  };
+    return {
+      chave44: chave,
+      cStat,
+      xMotivo,
+      protocolo,
+      autorizado: cStat === '100' || cStat === '150',
+      cancelado: cStat === '101' || cStat === '151' || cStat === '155',
+      dataRecebimento,
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isSchemaError = /schema|xsd|not expected|expected/i.test(msg);
+    if (!isSchemaError) {
+      throw err;
+    }
+
+    // Fallback SOAP 1.2 direto para consSitNFe 4.00 caso a pré-validação interna da lib falhe
+    const ret = await consultarSitNFeSoap(chave, config);
+    const cStat = ret.cStat || ret.infProt?.cStat || '';
+    const xMotivo = ret.xMotivo || ret.infProt?.xMotivo || '';
+    const protocolo = ret.infProt?.nProt || undefined;
+    const dataRecebimento = ret.infProt?.dhRecbto || ret.dhRecbto || undefined;
+
+    return {
+      chave44: chave,
+      cStat,
+      xMotivo,
+      protocolo,
+      autorizado: cStat === '100' || cStat === '150',
+      cancelado: cStat === '101' || cStat === '151' || cStat === '155',
+      dataRecebimento,
+    };
+  }
 }
 
 export async function cancelarNFeEngine(

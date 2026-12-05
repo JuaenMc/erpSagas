@@ -91,7 +91,8 @@ export interface NFeEmitenteConfig {
   ie?: string;
   razaoSocial: string;
   fantasia: string;
-  crt: 1;
+  /** 1 = Simples Nacional, 4 = Simples Nacional - Microempreendedor Individual (MEI, NT 2024.001). */
+  crt: 1 | 4;
   endereco: {
     logradouro: string;
     numero: string;
@@ -175,6 +176,15 @@ export function resolveCsosn(value?: string): NFeCsosn {
   return normalized;
 }
 
+export function resolveCrt(value?: string): 1 | 4 {
+  const normalized = (value || '4').trim();
+  if (normalized === '1') return 1;
+  if (normalized === '4') return 4;
+  throw new Error(
+    `NFE_CRT inválido: "${normalized}". Valores suportados na Fase 1: "4" (MEI — NT 2024.001) ou "1" (Simples Nacional).`
+  );
+}
+
 /**
  * TRAVA DE SEGURANÇA OBRIGATÓRIA DA FASE 1.
  * Bloqueia em runtime qualquer tentativa de executar fora do ambiente de homologação.
@@ -247,6 +257,7 @@ export function loadNFeConfig(options?: { skipCertificateFileCheck?: boolean }):
   }
 
   const csosnPadrao = resolveCsosn(process.env.NFE_CSOSN);
+  const crt = resolveCrt(process.env.NFE_CRT);
   const seriePadrao = String(Number(process.env.NFE_SERIE?.trim() || '1'));
   if (!/^\d{1,3}$/.test(seriePadrao)) {
     throw new Error(`NFE_SERIE inválido: "${process.env.NFE_SERIE}".`);
@@ -267,7 +278,7 @@ export function loadNFeConfig(options?: { skipCertificateFileCheck?: boolean }):
       ie: ieDigits,
       razaoSocial,
       fantasia,
-      crt: 1,
+      crt,
       endereco: {
         logradouro,
         numero,

@@ -99,8 +99,8 @@ async function main(): Promise<void> {
   const baseNumero = Number(String(Date.now()).slice(-6));
   const altDest = pickAlternateUf(config.emitente.endereco.uf);
 
-  // Em homologação, utilizar o próprio CNPJ do emitente como destinatário é aceito pela SEFAZ sem CPF real de terceiros
-  const destDoc = config.emitente.cnpj;
+  // Em homologação B2C (consumidor final não contribuinte, indIEDest=9), utiliza CPF de teste matematicamente válido
+  const destDoc = '52998224725';
 
   console.log(`Ambiente     : HOMOLOGAÇÃO (tpAmb=2)`);
   console.log(`Emitente UF  : ${config.emitente.endereco.uf} (cUF=${config.cUF})`);
