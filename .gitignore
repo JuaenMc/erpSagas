@@ -7,5 +7,11 @@ coverage/
 .env*
 !.env.example
 .neon
-!.env.example
 .backups/
+
+# Certificados digitais A1 e artefatos temporários de NF-e (NUNCA versionar)
+*.pfx
+*.p12
+certificado.pfx
+tmp/
+tmp/nfe-teste/

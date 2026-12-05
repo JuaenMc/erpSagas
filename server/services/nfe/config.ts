@@ -1,0 +1,289 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import dotenv from 'dotenv';
+import type { NFeCsosn } from './types';
+
+let dotenvLoaded = false;
+
+/**
+ * Carrega `.env.local` (prioridade) e `.env` sem sobrescrever variáveis já definidas em `process.env`.
+ */
+export function loadNFeDotenv(cwd: string = process.cwd()): void {
+  if (dotenvLoaded) return;
+  dotenvLoaded = true;
+
+  const envLocalPath = path.resolve(cwd, '.env.local');
+  const envDefaultPath = path.resolve(cwd, '.env');
+
+  if (fs.existsSync(envLocalPath)) {
+    dotenv.config({ path: envLocalPath, override: false });
+  }
+  if (fs.existsSync(envDefaultPath)) {
+    dotenv.config({ path: envDefaultPath, override: false });
+  }
+}
+
+export const UF_TO_CUF: Record<string, number> = {
+  RO: 11,
+  AC: 12,
+  AM: 13,
+  RR: 14,
+  PA: 15,
+  AP: 16,
+  TO: 17,
+  MA: 21,
+  PI: 22,
+  CE: 23,
+  RN: 24,
+  PB: 25,
+  PE: 26,
+  AL: 27,
+  SE: 28,
+  BA: 29,
+  MG: 31,
+  ES: 32,
+  RJ: 33,
+  SP: 35,
+  PR: 41,
+  SC: 42,
+  RS: 43,
+  MS: 50,
+  MT: 51,
+  GO: 52,
+  DF: 53,
+};
+
+/**
+ * Código IBGE da capital de cada UF como fallback seguro quando `NFE_ENDERECO_CMUN` não for informado.
+ */
+export const UF_TO_CAPITAL_CMUN: Record<string, number> = {
+  RO: 1100205,
+  AC: 1200401,
+  AM: 1302603,
+  RR: 1400100,
+  PA: 1501402,
+  AP: 1600303,
+  TO: 1721000,
+  MA: 2111300,
+  PI: 2211001,
+  CE: 2304400,
+  RN: 2408102,
+  PB: 2507507,
+  PE: 2611606,
+  AL: 2704302,
+  SE: 2800308,
+  BA: 2927408,
+  MG: 3106200,
+  ES: 3205309,
+  RJ: 3304557,
+  SP: 3550308,
+  PR: 4106902,
+  SC: 4205407,
+  RS: 4314902,
+  MS: 5002704,
+  MT: 5103403,
+  GO: 5208707,
+  DF: 5300108,
+};
+
+export interface NFeEmitenteConfig {
+  cnpj: string;
+  ie?: string;
+  razaoSocial: string;
+  fantasia: string;
+  crt: 1;
+  endereco: {
+    logradouro: string;
+    numero: string;
+    complemento?: string;
+    bairro: string;
+    cidade: string;
+    codigoMunicipio: number;
+    uf: string;
+    cep: string;
+    telefone?: string;
+  };
+}
+
+export interface NFeRuntimeConfig {
+  env: 'homologation';
+  /** 2 = Homologação (travado em Fase 1). */
+  ambiente: 2;
+  pfxPath: string;
+  pfxPassword: string;
+  emitente: NFeEmitenteConfig;
+  cUF: number;
+  ncmPadrao: string;
+  csosnPadrao: NFeCsosn;
+  seriePadrao: string;
+  outputDir: string;
+}
+
+export function onlyDigits(value: string): string {
+  return value.replace(/\D/g, '');
+}
+
+export function normalizeUf(uf: string): string {
+  const normalized = (uf || '').trim().toUpperCase();
+  if (!UF_TO_CUF[normalized]) {
+    throw new Error(`UF inválida: "${uf}". Informe uma sigla de estado brasileiro (ex: SP, RJ, MG).`);
+  }
+  return normalized;
+}
+
+export function resolveCodigoUfIbge(uf: string): number {
+  const normalized = normalizeUf(uf);
+  return UF_TO_CUF[normalized];
+}
+
+export function resolveCodigoMunicipio(uf: string, explicitCmum?: number | string): number {
+  const normalizedUf = normalizeUf(uf);
+  if (explicitCmum !== undefined && explicitCmum !== null && String(explicitCmum).trim() !== '') {
+    const digits = onlyDigits(String(explicitCmum));
+    if (digits.length !== 7) {
+      throw new Error(`Código IBGE do município (cMun) inválido: "${explicitCmum}". Esperado 7 dígitos.`);
+    }
+    return Number(digits);
+  }
+  return UF_TO_CAPITAL_CMUN[normalizedUf];
+}
+
+/**
+ * Regra fiscal automática de CFOP e idDest para venda de mercadoria (MEI / Simples Nacional):
+ * - Mesma UF (operação interna): CFOP 5102, idDest = 1
+ * - Outra UF (operação interestadual): CFOP 6102, idDest = 2
+ */
+export function resolveCfopAndDestino(
+  ufEmitente: string,
+  ufDestino: string
+): { cfop: 5102 | 6102; idDest: 1 | 2 } {
+  const origem = normalizeUf(ufEmitente);
+  const destino = normalizeUf(ufDestino);
+  if (origem === destino) {
+    return { cfop: 5102, idDest: 1 };
+  }
+  return { cfop: 6102, idDest: 2 };
+}
+
+export function resolveCsosn(value?: string): NFeCsosn {
+  const normalized = (value || '102').trim();
+  if (normalized !== '102' && normalized !== '103') {
+    throw new Error(
+      `CSOSN inválido: "${normalized}". Na Fase 1 são suportados apenas CSOSN "102" ou "103".`
+    );
+  }
+  return normalized;
+}
+
+/**
+ * TRAVA DE SEGURANÇA OBRIGATÓRIA DA FASE 1.
+ * Bloqueia em runtime qualquer tentativa de executar fora do ambiente de homologação.
+ */
+export function assertHomologationOnly(envValue: string | undefined = process.env.NFE_ENV): void {
+  if (envValue !== 'homologation') {
+    throw new Error(
+      `BLOQUEADO (Fase 1): NFE_ENV deve ser exatamente "homologation". ` +
+        `Valor atual: "${envValue ?? '(não definido)'}". ` +
+        `Apontar para produção é estritamente proibido nesta fase.`
+    );
+  }
+}
+
+function requireEnv(name: string): string {
+  const val = process.env[name]?.trim();
+  if (!val) {
+    throw new Error(
+      `Variável de ambiente obrigatória ausente: ${name}. Configure-a no arquivo .env.local (nunca no repositório).`
+    );
+  }
+  return val;
+}
+
+export function loadNFeConfig(options?: { skipCertificateFileCheck?: boolean }): NFeRuntimeConfig {
+  loadNFeDotenv();
+
+  // Trava obrigatória da Fase 1 antes de ler qualquer credencial ou inicializar a lib
+  assertHomologationOnly(process.env.NFE_ENV);
+
+  const pfxPathRaw = requireEnv('NFE_PFX_PATH');
+  const pfxPath = path.isAbsolute(pfxPathRaw) ? pfxPathRaw : path.resolve(process.cwd(), pfxPathRaw);
+  const pfxPassword = requireEnv('NFE_PASSWORD');
+
+  if (!options?.skipCertificateFileCheck && !fs.existsSync(pfxPath)) {
+    throw new Error(
+      `Certificado A1 (.pfx) não encontrado no caminho informado em NFE_PFX_PATH: "${pfxPath}".`
+    );
+  }
+
+  const cnpj = onlyDigits(requireEnv('NFE_CNPJ'));
+  if (cnpj.length !== 14) {
+    throw new Error(`NFE_CNPJ inválido: esperado 14 dígitos numéricos.`);
+  }
+
+  const rawIe = process.env.NFE_IE?.trim();
+  const ieDigits = rawIe && rawIe.toUpperCase() !== 'ISENTO' ? onlyDigits(rawIe) : undefined;
+
+  const razaoSocial = requireEnv('NFE_RAZAO_SOCIAL');
+  const fantasia = process.env.NFE_FANTASIA?.trim() || razaoSocial;
+
+  const logradouro = requireEnv('NFE_ENDERECO_LOGRADOURO');
+  const numero = requireEnv('NFE_ENDERECO_NUMERO');
+  const complemento = process.env.NFE_ENDERECO_COMPLEMENTO?.trim() || undefined;
+  const bairro = requireEnv('NFE_ENDERECO_BAIRRO');
+  const cidade = requireEnv('NFE_ENDERECO_CIDADE');
+  const uf = normalizeUf(requireEnv('NFE_ENDERECO_UF'));
+  const cep = onlyDigits(requireEnv('NFE_ENDERECO_CEP'));
+  if (cep.length !== 8) {
+    throw new Error(`NFE_ENDERECO_CEP inválido: esperado 8 dígitos numéricos.`);
+  }
+
+  const telefoneRaw = process.env.NFE_ENDERECO_FONE?.trim();
+  const telefone = telefoneRaw ? onlyDigits(telefoneRaw) : undefined;
+  const codigoMunicipio = resolveCodigoMunicipio(uf, process.env.NFE_ENDERECO_CMUN);
+
+  const ncmPadrao = onlyDigits(process.env.NFE_NCM_PADRAO?.trim() || '61091000');
+  if (ncmPadrao.length !== 8) {
+    throw new Error(`NFE_NCM_PADRAO inválido: "${ncmPadrao}". Esperado NCM com 8 dígitos.`);
+  }
+
+  const csosnPadrao = resolveCsosn(process.env.NFE_CSOSN);
+  const seriePadrao = String(Number(process.env.NFE_SERIE?.trim() || '1'));
+  if (!/^\d{1,3}$/.test(seriePadrao)) {
+    throw new Error(`NFE_SERIE inválido: "${process.env.NFE_SERIE}".`);
+  }
+
+  const outputDir = path.resolve(
+    process.cwd(),
+    process.env.NFE_OUTPUT_DIR?.trim() || path.join('tmp', 'nfe-teste')
+  );
+
+  return {
+    env: 'homologation',
+    ambiente: 2,
+    pfxPath,
+    pfxPassword,
+    emitente: {
+      cnpj,
+      ie: ieDigits,
+      razaoSocial,
+      fantasia,
+      crt: 1,
+      endereco: {
+        logradouro,
+        numero,
+        complemento,
+        bairro,
+        cidade,
+        codigoMunicipio,
+        uf,
+        cep,
+        telefone,
+      },
+    },
+    cUF: resolveCodigoUfIbge(uf),
+    ncmPadrao,
+    csosnPadrao,
+    seriePadrao,
+    outputDir,
+  };
+}
