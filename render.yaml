@@ -1,0 +1,106 @@
+# Render Blueprint declarativo — SAGAS.MODA ERP API (erpSagas)
+# ATENCAO: ZERO valores secretos neste arquivo. Todos os segredos usam `sync: false`
+# e devem ser preenchidos exclusivamente no Render Dashboard -> Environment.
+# Gate fiscal: manter NFE_ENV=homologation e NFE_ALLOW_PRODUCTION=false ate concluir docs/NFE.md.
+
+services:
+  - type: web
+    name: erpsagas
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      # Runtime, Rede e CORS
+      - key: NODE_ENV
+        value: production
+      - key: PORT
+        value: "3001"
+      - key: CORS_ORIGINS
+        value: https://sagas.moda,https://www.sagas.moda,https://erp.sagas.moda,https://erpsagas.onrender.com,https://erp-sagas.vercel.app
+      - key: APP_PUBLIC_URL
+        value: https://sagas.moda
+      - key: API_PUBLIC_URL
+        value: https://erpsagas.onrender.com
+      - key: ERP_FRONTEND_URL
+        value: https://erp.sagas.moda
+
+      # Banco de Dados Neon PostgreSQL (segredos preenchidos no painel Render)
+      - key: DATABASE_URL
+        sync: false
+      - key: DATABASE_URL_UNPOOLED
+        sync: false
+
+      # Seguranca, Autenticacao e Criptografia (segredos preenchidos no painel Render)
+      - key: JWT_SECRET
+        sync: false
+      - key: ERP_INTERNAL_API_KEY
+        sync: false
+      - key: PII_ENCRYPTION_KEY
+        sync: false
+      - key: OAUTH_STATE_SECRET
+        sync: false
+      - key: FIREBASE_PROJECT_ID
+        sync: false
+
+      # Pagamentos / PIX
+      - key: PIX_MODE
+        value: static
+      - key: MERCADOPAGO_ACCESS_TOKEN
+        sync: false
+      - key: MERCADOPAGO_WEBHOOK_SECRET
+        sync: false
+
+      # NF-e / SEFAZ — Travado em homologacao ate autorizacao explicita de go-live
+      - key: NFE_ENV
+        value: homologation
+      - key: NFE_ALLOW_PRODUCTION
+        value: "false"
+      - key: NFE_CRT
+        value: "4"
+      - key: NFE_CSOSN
+        value: "102"
+      - key: NFE_SERIE
+        value: "1"
+      - key: NFE_INITIAL_NUMBER
+        value: "1"
+      - key: NFE_NCM_PADRAO
+        value: "61091000"
+      - key: NFE_ICP_CA_PATH
+        value: certs/icp-brasil-chain.pem
+      - key: NFE_ENDERECO_UF
+        value: SP
+      - key: NFE_PFX_BASE64
+        sync: false
+      - key: NFE_PASSWORD
+        sync: false
+      - key: NFE_CNPJ
+        sync: false
+      - key: NFE_IE
+        sync: false
+      - key: NFE_RAZAO_SOCIAL
+        sync: false
+      - key: NFE_FANTASIA
+        sync: false
+      - key: NFE_ENDERECO_LOGRADOURO
+        sync: false
+      - key: NFE_ENDERECO_NUMERO
+        sync: false
+      - key: NFE_ENDERECO_COMPLEMENTO
+        sync: false
+      - key: NFE_ENDERECO_BAIRRO
+        sync: false
+      - key: NFE_ENDERECO_CIDADE
+        sync: false
+      - key: NFE_ENDERECO_CMUN
+        sync: false
+      - key: NFE_ENDERECO_CEP
+        sync: false
+      - key: NFE_ENDERECO_FONE
+        sync: false
+
+      # Backup Fiscal 5 Anos — Google Drive (segredos preenchidos no painel Render)
+      - key: GOOGLE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: DRIVE_FOLDER_ID
+        sync: false
