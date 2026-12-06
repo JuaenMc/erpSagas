@@ -16,6 +16,7 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "db:backup": "node scripts/backup-neon.mjs",
+    "drive:test": "tsx server/services/nfe/drive-test.ts",
     "nfe:teste-homologacao": "tsx server/services/nfe/teste-homologacao.ts",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"

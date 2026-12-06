@@ -129,37 +129,59 @@ O serviço `server/services/nfe/backupDrive.ts` envia `<chave44>.xml` e `<chave4
 1. No Google Cloud Console, crie uma **Service Account** e gere a chave JSON.
 2. Ative a **Google Drive API** no projeto.
 3. No Google Drive, crie uma pasta (ex: `SAGAS-NFE-BACKUP-5ANOS`) e compartilhe como **Editor** com o `client_email` da Service Account.
-4. Configure no ambiente do servidor:
+4. Configure no ambiente do servidor (ou `.env.local`, nunca no Git):
    - `GOOGLE_SERVICE_ACCOUNT_JSON` (conteúdo JSON da Service Account ou caminho para o arquivo `.json` fora do Git)
    - `DRIVE_FOLDER_ID` (ID da pasta compartilhada)
-
-### 5.3 Download da Cadeia de Certificados ICP-Brasil (`certs/icp-brasil-chain.pem`)
-
-Em **produção** (`NFE_ENV=production`), `transmit.ts` exige `rejectUnauthorized: true` e carrega a cadeia ICP-Brasil a partir de `certs/icp-brasil-chain.pem` (ou `NFE_ICP_CA_PATH`). Para gerar o arquivo antes do go-live:
+5. Valide a conectividade real antes do go-live com o teste automatizado:
 
 ```bash
-mkdir -p certs
-# Baixe a cadeia oficial AC Raiz Brasileira v5 + intermediárias da SEFAZ-SP no repositório oficial do ITI:
-# https://www.gov.br/iti/pt-br/assuntos/repositorio/cadeias-da-icp-brasil
-# Converta .crt/.cer (DER) para PEM se necessário e concatene em ordem (intermediárias + raiz):
-#   openssl x509 -inform DER -in ac_intermediaria.crt -outform PEM >> certs/icp-brasil-chain.pem
-#   openssl x509 -inform DER -in ac_raiz_v5.crt       -outform PEM >> certs/icp-brasil-chain.pem
+npm run drive:test
+```
+
+O script `server/services/nfe/drive-test.ts` envia 1 arquivo temporário (`TESTE-drive-check-<timestamp>.txt`) para `DRIVE_FOLDER_ID`, confirma o `fileId` retornado pela Google Drive API v3 e remove o arquivo imediatamente via `DELETE`. Caso as variáveis ainda não estejam configuradas localmente, o comando exibe quais envs faltam sem falhar com stack obscuro.
+
+### 5.3 Cadeia de Certificados ICP-Brasil (`certs/icp-brasil-chain.pem`)
+
+Em **produção** (`NFE_ENV=production`), `config.ts` e `transmit.ts` exigem `rejectUnauthorized: true` e carregam a cadeia oficial ICP-Brasil a partir de `certs/icp-brasil-chain.pem` (ou `NFE_ICP_CA_PATH`).
+
+O arquivo **`certs/icp-brasil-chain.pem`** já está instalado e validado no repositório com os **186 certificados oficiais ativos do repositório do ITI** (`ACcompactado.zip`), incluindo:
+- **6 AC Raiz Brasileira** (autoassinadas): `ICP-Brasilv5`, `ICP-Brasilv6`, `ICP-Brasilv7`, `ICP-Brasilv10`, `ICP-Brasilv11` e `ICP-Brasilv12`;
+- **180 ACs Intermediárias oficiais** (incluindo `AC SOLUTI SSL EV G4`, `AC-SERPRO-SSLv1-v10`, `AC-Certisign-ICP-Brasil-SSL-EV-G4`, `AC-VALID-SSL-EV`, `ACIMPRENSAOFICIALRFBSSL`, etc.).
+
+#### Validação da Cadeia (OpenSSL + Vitest)
+
+```bash
+# 1) Validação TLS real contra o endpoint de produção da SEFAZ-SP (somente handshake TLS, sem envio de NF-e)
+openssl s_client -connect nfe.fazenda.sp.gov.br:443 -servername nfe.fazenda.sp.gov.br \
+  -CAfile certs/icp-brasil-chain.pem -verify_return_error < /dev/null
+# Resultado esperado: Verify return code: 0 (ok)
+
+# 2) Se atualizar a partir de um pacote PKCS#7 (.p7b) oficial do ITI:
+openssl pkcs7 -inform DER -in icpbrasil.p7b -print_certs -out certs/icp-brasil-chain.pem
+
+# 3) Se atualizar a partir do pacote oficial completo ACcompactado.zip do ITI:
+#    http://acraiz.icpbrasil.gov.br/credenciadas/CertificadosAC-ICP-Brasil/ACcompactado.zip
+#    (extrair os .crt em pasta temporária, concatenar em PEM em certs/icp-brasil-chain.pem e remover os temporários)
+
+# 4) Validação automatizada da cadeia X509 e dos gates de produção:
+npx vitest run server/services/nfe/__tests__/nfe-gate-drive.test.ts
 ```
 
 > [!IMPORTANT]
-> Nunca versionar `.pfx` ou senhas em `certs/`. Apenas certificados **públicos** de Autoridades Certificadoras (`icp-brasil-chain.pem`) podem ficar em `certs/`.
+> Nunca versionar `.pfx`, `.p12`, chaves privadas ou senhas em `certs/`. Apenas certificados **públicos** de Autoridades Certificadoras (`icp-brasil-chain.pem`) podem ficar em `certs/`.
 
 ### 5.4 Checklist Obrigatório de Go-Live para Produção
 
-A virada para produção é **travada em runtime**: `NFE_ENV="production"` só é aceito quando **`NFE_ALLOW_PRODUCTION="true"`** também está definido explicitamente. Antes de ativar ambas as variáveis, conclua todos os itens abaixo:
+A virada para produção é **travada em runtime**: `NFE_ENV="production"` só é aceito quando **`NFE_ALLOW_PRODUCTION="true"`** também está definido explicitamente **e** o arquivo `certs/icp-brasil-chain.pem` (ou `NFE_ICP_CA_PATH`) existe. Antes de ativar ambas as variáveis, conclua todos os itens abaixo:
 
+- [x] **Cadeia ICP-Brasil instalada e validada:** `certs/icp-brasil-chain.pem` presente no repositório (186 certificados oficiais ITI — AC Raiz v5/v10/v11/v12 + intermediárias), validado com `openssl verify` + `openssl s_client -CAfile certs/icp-brasil-chain.pem -connect nfe.fazenda.sp.gov.br:443` (`Verify return code: 0 (ok)`) e coberto por `nfe-gate-drive.test.ts` (TLS `rejectUnauthorized: true`).
+- [x] **Gates de segurança validados em teste:** `npx vitest run server/services/nfe/__tests__/nfe-gate-drive.test.ts server/services/nfe/__tests__/nfe-phase2.test.ts` confirma bloqueio de `NFE_ENV=production` sem `NFE_ALLOW_PRODUCTION=true` e bloqueio quando `icp-brasil-chain.pem` está ausente.
 - [ ] **Validação contábil:** Contador validou **CRT** (`4` MEI conforme NT 2024.001 ou `1` Simples Nacional), **CFOP** (`5102` interna / `6102` interestadual), **CSOSN** (`102`/`103`) e **NCM** de todos os produtos cadastrados.
 - [ ] **Credenciamento SEFAZ:** CNPJ + Inscrição Estadual habilitados para emissão de NF-e modelo 55 em **Produção** na SEFAZ-SP.
-- [ ] **Certificado A1 renovado + senha nova:** Novo `.pfx` instalado fora do repositório (`NFE_PFX_PATH`) e senha rotacionada (`NFE_PASSWORD`) nos secrets do servidor (nunca no Git).
-- [ ] **Cadeia ICP-Brasil instalada:** Arquivo `certs/icp-brasil-chain.pem` presente e validado (TLS `rejectUnauthorized: true`).
-- [ ] **Backup 5 anos testado:** `GOOGLE_SERVICE_ACCOUNT_JSON` + `DRIVE_FOLDER_ID` validados com upload bem-sucedido de XML + DANFE e gravação de `driveFileId` no Neon.
-- [ ] **Ativação controlada:** Definir `NFE_ENV="production"` e `NFE_ALLOW_PRODUCTION="true"`.
-- [ ] **Teste piloto real:** Emitir **1 NF-e real de valor baixo** (ex: R$ 1,00–R$ 5,00), consultar a chave de 44 dígitos no Portal Nacional da NF-e, verificar o DANFE sem marca de homologação e cancelar a nota teste dentro do prazo legal (24h em SP) se aplicável.
+- [ ] **Certificado A1 renovado + senha nova:** Novo `.pfx` instalado fora do repositório (`NFE_PFX_PATH` local ou `NFE_PFX_BASE64` no Render) e senha rotacionada (`NFE_PASSWORD`) nos secrets do servidor (nunca no Git).
+- [ ] **Backup 5 anos validado com credenciais reais:** Configurar `GOOGLE_SERVICE_ACCOUNT_JSON` + `DRIVE_FOLDER_ID` no ambiente, rodar **`npm run drive:test`** confirmando upload (`TESTE-drive-check-*.txt`), retorno do `fileId` e `DELETE` automático, e confirmar gravação de `driveFileId` no Neon após emissão em homologação.
+- [ ] **Ativação controlada:** Somente após todos os itens acima concluídos, definir `NFE_ENV="production"` e `NFE_ALLOW_PRODUCTION="true"`.
+- [ ] **Teste piloto real:** Emitir **1 NF-e real de valor baixo** (ex: R$ 1,00–R$ 5,00), consultar a chave de 44 dígitos no Portal Nacional da NF-e, verificar o DANFE sem marca de homologação, confirmar o backup no Google Drive e cancelar a nota teste dentro do prazo legal (24h em SP) se aplicável.
 
 ---
 
