@@ -36,7 +36,9 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
   // Estado para gestão real de Status e Código de Rastreio (Tarefa 4)
   const [statusInput, setStatusInput] = useState<string>('PENDING_PAYMENT');
   const [trackingInput, setTrackingInput] = useState<string>('');
+  const [pixReferenceInput, setPixReferenceInput] = useState<string>('');
   const [savingOrderId, setSavingOrderId] = useState<string | null>(null);
+  const [confirmingPixOrderId, setConfirmingPixOrderId] = useState<string | null>(null);
   const [emittingNfeOrderId, setEmittingNfeOrderId] = useState<string | null>(null);
   const [downloadingDocKey, setDownloadingDocKey] = useState<string | null>(null);
   const [orderNotice, setOrderNotice] = useState<string | null>(null);
@@ -45,7 +47,14 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
   const canEmitNfe = (order: Order): boolean => {
     if (order.nfeKey && order.nfeKey.trim().length === 44) return false;
     const pStatus = String(order.paymentStatus || '').toUpperCase();
-    return pStatus === 'APPROVED' || pStatus === 'PAID';
+    const bStatus = getOrderBackendStatus(order);
+    return (
+      pStatus === 'APPROVED' ||
+      pStatus === 'PAID' ||
+      ['PAID', 'PICKING', 'CHECKED', 'PACKED', 'SHIPPED', 'OUT_FOR_DELIVERY', 'DELIVERED'].includes(
+        bStatus
+      )
+    );
   };
 
   const handleEmitNfe = async (order: Order) => {
@@ -156,6 +165,62 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
       setTrackingInput(selectedOrder.trackingCode || selectedOrder.trackingNumber || '');
     }
   }, [selectedOrder]);
+
+  useEffect(() => {
+    setPixReferenceInput('');
+  }, [selectedOrder?.id]);
+
+  // Confirmação manual atômica de pagamento PIX (baixa estoque + libera NF-e e etiqueta 100x150)
+  const handleConfirmPixPayment = async (order: Order, reference?: string) => {
+    try {
+      setConfirmingPixOrderId(order.id);
+      const trimmedRef = (reference ?? '').trim();
+      const res = await apiClient.post<any>(`/api/admin/orders/${order.id}/confirm-pix`, {
+        ...(trimmedRef ? { paymentReference: trimmedRef } : {}),
+      });
+
+      const resolvedStatus = (res?.data?.status || 'PAID') as Order['backendStatus'];
+      const updatedOrder: Order = {
+        ...order,
+        status:
+          resolvedStatus === 'SHIPPED'
+            ? 'SHIPPED'
+            : resolvedStatus === 'DELIVERED'
+            ? 'DELIVERED'
+            : resolvedStatus === 'PACKED'
+            ? 'LABEL_GENERATED'
+            : 'PAID',
+        backendStatus: resolvedStatus || 'PAID',
+        paymentStatus: 'APPROVED',
+        paidAt: res?.data?.paidAt || new Date().toISOString(),
+        deliveryStatus:
+          resolvedStatus === 'DELIVERED'
+            ? 'ENTREGUE'
+            : resolvedStatus === 'SHIPPED'
+            ? 'EM_TRANSITO'
+            : 'POSTADO',
+      };
+
+      setOrders((prev) => prev.map((o) => (o.id === order.id ? updatedOrder : o)));
+      if (selectedOrder?.id === order.id) {
+        setSelectedOrder(updatedOrder);
+        setStatusInput(resolvedStatus || 'PAID');
+        setPixReferenceInput('');
+      }
+
+      setOrderNotice(
+        `Pagamento PIX confirmado para o pedido ${order.orderNumber}${
+          trimmedRef ? ` (Ref: ${trimmedRef})` : ''
+        }. Botões Emitir NF-e e Etiqueta 100x150 (PDF/ZPL) liberados!`
+      );
+      setTimeout(() => setOrderNotice(null), 5000);
+    } catch (err: any) {
+      setOrderNotice(`Erro ao confirmar pagamento PIX: ${err?.message || 'Falha na API'}`);
+      setTimeout(() => setOrderNotice(null), 5000);
+    } finally {
+      setConfirmingPixOrderId(null);
+    }
+  };
 
   // Filtros Avançados
   const [filterChannel, setFilterChannel] = useState<string>('ALL');
@@ -696,6 +761,21 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                         className="mt-3 pt-2.5 border-t border-stone-100 flex flex-wrap items-center justify-end gap-1 text-xs"
                         onClick={(e) => e.stopPropagation()}
                       >
+                        {currentStatus === 'PENDING_PAYMENT' && (
+                          <button
+                            type="button"
+                            disabled={confirmingPixOrderId === order.id || savingOrderId === order.id}
+                            onClick={() => handleConfirmPixPayment(order)}
+                            className="px-2.5 py-1 rounded-lg text-[10px] font-bold border border-emerald-600 bg-emerald-600 hover:bg-emerald-700 text-white transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed inline-flex items-center gap-1 mr-auto"
+                          >
+                            {confirmingPixOrderId === order.id ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <CheckCircle2 className="w-3 h-3" />
+                            )}
+                            <span>Confirmar pagamento PIX</span>
+                          </button>
+                        )}
                         {(
                           [
                             { id: 'PENDING_PAYMENT', label: 'Pendente', requiresPaid: false },
@@ -747,6 +827,50 @@ export const LogisticsHub: React.FC<LogisticsHubProps> = ({ orders, setOrders })
                   {selectedOrder.customerName}
                 </span>
               </div>
+
+              {getOrderBackendStatus(selectedOrder) === 'PENDING_PAYMENT' && (
+                <div className="p-3.5 rounded-xl bg-emerald-50/80 border border-emerald-200 space-y-2.5 text-xs">
+                  <div className="flex items-center gap-2 text-emerald-900 font-bold">
+                    <CreditCard className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>Confirmação Manual de Pagamento PIX</span>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor="pix-reference-input"
+                      className="block text-[11px] font-bold text-emerald-900 mb-1"
+                    >
+                      Referência do comprovante PIX (opcional):
+                    </label>
+                    <input
+                      id="pix-reference-input"
+                      type="text"
+                      value={pixReferenceInput}
+                      onChange={(e) => setPixReferenceInput(e.target.value)}
+                      placeholder="Ex: E2E123456789... ou comprovante WhatsApp"
+                      maxLength={200}
+                      className="w-full px-3 py-2 rounded-xl border border-emerald-300 bg-white text-stone-900 font-mono text-xs focus:outline-none focus:border-emerald-500"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    disabled={confirmingPixOrderId === selectedOrder.id || savingOrderId === selectedOrder.id}
+                    onClick={() => handleConfirmPixPayment(selectedOrder, pixReferenceInput)}
+                    className="w-full py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center justify-center gap-2 shadow-xs transition-colors cursor-pointer disabled:opacity-50"
+                  >
+                    {confirmingPixOrderId === selectedOrder.id ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        <span>Confirmando PIX & Baixando Estoque...</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-4 h-4" />
+                        <span>Confirmar pagamento PIX</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                 <div>

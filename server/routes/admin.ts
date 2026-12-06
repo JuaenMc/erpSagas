@@ -16,20 +16,103 @@ import {
 const router = Router();
 router.use(requireAdmin);
 
+export interface FiscalSummary {
+  nfeToday: number;
+  nfePending: number;
+  nfeRejected: number;
+  nfeAuthorizedTotal: number;
+}
+
+export const PAID_ORDER_STATUSES: OrderStatus[] = [
+  OrderStatus.PAID,
+  OrderStatus.PICKING,
+  OrderStatus.CHECKED,
+  OrderStatus.PACKED,
+  OrderStatus.SHIPPED,
+  OrderStatus.OUT_FOR_DELIVERY,
+  OrderStatus.DELIVERED,
+];
+
+export function getStartOfToday(referenceDate: Date = new Date()): Date {
+  const start = new Date(referenceDate);
+  start.setHours(0, 0, 0, 0);
+  return start;
+}
+
+export async function computeFiscalSummary(
+  dbClient: Pick<typeof prisma, 'order'> = prisma,
+  referenceDate: Date = new Date()
+): Promise<FiscalSummary> {
+  const startOfToday = getStartOfToday(referenceDate);
+  const [nfeToday, nfePending, nfeRejected, nfeAuthorizedTotal] = await Promise.all([
+    dbClient.order.count({
+      where: {
+        nfeStatus: 'AUTORIZADA',
+        nfeEmittedAt: { gte: startOfToday },
+      },
+    }),
+    dbClient.order.count({
+      where: {
+        OR: [
+          { nfeStatus: 'PENDENTE', status: { not: OrderStatus.CANCELLED } },
+          {
+            status: { in: PAID_ORDER_STATUSES },
+            nfeStatus: null,
+            OR: [{ nfeKey44: null }, { nfeKey44: '' }],
+          },
+        ],
+      },
+    }),
+    dbClient.order.count({
+      where: {
+        nfeStatus: 'REJEITADA',
+      },
+    }),
+    dbClient.order.count({
+      where: {
+        OR: [
+          { nfeStatus: 'AUTORIZADA' },
+          {
+            AND: [{ nfeKey44: { not: null } }, { nfeKey44: { not: '' } }],
+          },
+        ],
+      },
+    }),
+  ]);
+
+  return {
+    nfeToday,
+    nfePending,
+    nfeRejected,
+    nfeAuthorizedTotal,
+  };
+}
+
+function normalizePaymentReference(raw: unknown): string | null | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== 'string') {
+    const err: any = new Error('Referência do comprovante PIX inválida.');
+    err.statusCode = 400;
+    err.name = 'ValidationError';
+    throw err;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (trimmed.length > 200) {
+    const err: any = new Error('Referência do comprovante PIX excede o limite de 200 caracteres.');
+    err.statusCode = 400;
+    err.name = 'ValidationError';
+    throw err;
+  }
+  return trimmed;
+}
+
 // ============================================================================
 // 1. GET /api/admin/stats - KPIs Financeiros e Operacionais Reais (Prisma Sum/Count)
 // ============================================================================
 router.get('/stats', async (_req: Request, res: Response, next: NextFunction) => {
   try {
-    const validStatuses: OrderStatus[] = [
-      OrderStatus.PAID,
-      OrderStatus.PICKING,
-      OrderStatus.CHECKED,
-      OrderStatus.PACKED,
-      OrderStatus.SHIPPED,
-      OrderStatus.OUT_FOR_DELIVERY,
-      OrderStatus.DELIVERED,
-    ];
+    const validStatuses: OrderStatus[] = PAID_ORDER_STATUSES;
 
     const [
       paidAgg,
@@ -43,6 +126,7 @@ router.get('/stats', async (_req: Request, res: Response, next: NextFunction) =>
       totalProductsCount,
       stockAgg,
       nonCancelledOrdersWithItems,
+      fiscalSummary,
     ] = await Promise.all([
       prisma.order.aggregate({
         where: { status: { in: validStatuses } },
@@ -92,6 +176,7 @@ router.get('/stats', async (_req: Request, res: Response, next: NextFunction) =>
         },
         orderBy: { createdAt: 'desc' },
       }),
+      computeFiscalSummary(prisma),
     ]);
 
     // Faturamento bruto e líquido considerando pedidos ativos (não cancelados)
@@ -155,6 +240,7 @@ router.get('/stats', async (_req: Request, res: Response, next: NextFunction) =>
         totalPhysicalStock,
         totalReservedStock,
         channelBreakdown: channelTotals,
+        fiscalSummary,
       },
     });
   } catch (error) {
@@ -232,6 +318,7 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
         status: o.status,
         paymentMethod: o.paymentMethod || 'PIX',
         paymentStatus: o.paymentStatus || (o.status === 'PENDING_PAYMENT' ? 'PENDING' : 'APPROVED'),
+        paymentReference: o.paymentId || null,
         trackingCode: o.trackingCode || o.packages?.[0]?.trackingCode || null,
         subtotal: itemsSubtotal,
         grossTotal: Number(o.grossTotal),
@@ -289,12 +376,427 @@ router.get('/orders', async (req: Request, res: Response, next: NextFunction) =>
 });
 
 // ============================================================================
+// Helper atômico compartilhado: Atualização de Status + Confirmação Manual PIX
+// ============================================================================
+interface OrderStatusUpdateInput {
+  orderIdOrNumber: string;
+  status?: OrderStatus;
+  trackingCode?: string;
+  carrierName?: string;
+  paymentReference?: string | null;
+  actorUserId?: string | null;
+  mode: 'status_update' | 'confirm_pix';
+}
+
+async function updateOrderStatusAtomic(input: OrderStatusUpdateInput) {
+  const {
+    orderIdOrNumber,
+    status,
+    trackingCode,
+    carrierName = 'Correios SEDEX',
+    paymentReference,
+    actorUserId,
+    mode,
+  } = input;
+
+  let existing = await prisma.order.findUnique({
+    where: { id: orderIdOrNumber },
+    include: { items: true, customer: true, packages: true },
+  });
+
+  if (!existing) {
+    existing = await prisma.order.findFirst({
+      where: { orderNumber: orderIdOrNumber },
+      include: { items: true, customer: true, packages: true },
+    });
+  }
+
+  if (!existing) {
+    const err: any = new Error('Pedido não encontrado.');
+    err.statusCode = 404;
+    err.name = 'NotFoundError';
+    throw err;
+  }
+
+  const warehouse =
+    (await prisma.warehouse.findFirst({ where: { code: 'CD-SP-01' } })) ||
+    (await prisma.warehouse.findFirst());
+
+  const paidTargetStatuses: OrderStatus[] = PAID_ORDER_STATUSES;
+
+  const expeditionStatuses: OrderStatus[] = [
+    OrderStatus.PICKING,
+    OrderStatus.CHECKED,
+    OrderStatus.PACKED,
+    OrderStatus.SHIPPED,
+    OrderStatus.OUT_FOR_DELIVERY,
+    OrderStatus.DELIVERED,
+  ];
+
+  return prisma.$transaction(async (tx) => {
+    // Lock exclusivo na linha do pedido para prevenir race conditions em transições concorrentes
+    const lockedOrders: Array<{
+      id: string;
+      status: OrderStatus;
+      paidAt?: Date | null;
+      paymentStatus?: string | null;
+      paymentId?: string | null;
+    }> = await tx.$queryRaw`
+      SELECT id, status, "paidAt", "paymentStatus", "paymentId" FROM "Order" WHERE id = ${existing!.id} FOR UPDATE
+    `;
+    if (!lockedOrders || lockedOrders.length === 0) {
+      const err: any = new Error('Pedido não encontrado.');
+      err.statusCode = 404;
+      err.name = 'NotFoundError';
+      throw err;
+    }
+
+    const prevStatus = lockedOrders[0].status;
+    const lockedPaidAt =
+      lockedOrders[0].paidAt !== undefined ? lockedOrders[0].paidAt : existing!.paidAt;
+    const lockedPaymentStatus =
+      lockedOrders[0].paymentStatus !== undefined
+        ? lockedOrders[0].paymentStatus
+        : existing!.paymentStatus;
+    const lockedPaymentId =
+      lockedOrders[0].paymentId !== undefined ? lockedOrders[0].paymentId : existing!.paymentId;
+
+    // Modo dedicado de confirmação manual PIX (idempotente para pedidos já pagos)
+    if (mode === 'confirm_pix') {
+      if (prevStatus === OrderStatus.CANCELLED || prevStatus === OrderStatus.RETURNED) {
+        const err: any = new Error(
+          `Não é permitido confirmar pagamento PIX de um pedido ${prevStatus}.`
+        );
+        err.statusCode = 400;
+        err.name = 'InvalidStatusError';
+        throw err;
+      }
+
+      if (paidTargetStatuses.includes(prevStatus)) {
+        const patchData: any = {};
+        if (!lockedPaidAt) patchData.paidAt = new Date();
+        if (lockedPaymentStatus !== 'APPROVED') patchData.paymentStatus = 'APPROVED';
+        if (paymentReference && !lockedPaymentId) patchData.paymentId = paymentReference;
+
+        const ord =
+          Object.keys(patchData).length > 0
+            ? await tx.order.update({ where: { id: existing!.id }, data: patchData })
+            : await tx.order.findUniqueOrThrow({ where: { id: existing!.id } });
+
+        return { order: ord, idempotent: true };
+      }
+    }
+
+    const nextStatus =
+      mode === 'confirm_pix' ? OrderStatus.PAID : ((status as OrderStatus) || prevStatus);
+
+    // Bloqueio 409: não permitir separar, imprimir etiqueta ou expedir sem pagamento confirmado
+    const isUnpaidPending =
+      prevStatus === OrderStatus.PENDING_PAYMENT &&
+      !lockedPaidAt &&
+      lockedPaymentStatus !== 'APPROVED';
+
+    if (isUnpaidPending && expeditionStatuses.includes(nextStatus)) {
+      const err: any = new Error(
+        'Pagamento não confirmado. Confirme o pagamento (PAID) antes de separar, imprimir etiqueta ou expedir o pedido.'
+      );
+      err.statusCode = 409;
+      err.name = 'PaymentRequiredError';
+      throw err;
+    }
+
+    // Impor transições de estado válidas
+    if (
+      (prevStatus === OrderStatus.CANCELLED || prevStatus === OrderStatus.RETURNED) &&
+      nextStatus !== prevStatus
+    ) {
+      const err: any = new Error(
+        `Não é permitido alterar o status de um pedido ${prevStatus} para ${nextStatus}.`
+      );
+      err.statusCode = 400;
+      err.name = 'InvalidStatusError';
+      throw err;
+    }
+    if (
+      nextStatus === OrderStatus.PENDING_PAYMENT &&
+      prevStatus !== OrderStatus.PENDING_PAYMENT
+    ) {
+      const err: any = new Error(
+        `Não é permitido retornar um pedido ${prevStatus} para PENDING_PAYMENT.`
+      );
+      err.statusCode = 400;
+      err.name = 'InvalidStatusError';
+      throw err;
+    }
+
+    // Agregar itens por variationId ordenados para evitar deadlocks e múltiplas atualizações na mesma linha
+    const qtyByVariation = new Map<string, number>();
+    for (const item of existing!.items || []) {
+      qtyByVariation.set(
+        item.variationId,
+        (qtyByVariation.get(item.variationId) || 0) + Number(item.quantity || 0)
+      );
+    }
+    const sortedVariationEntries = Array.from(qtyByVariation.entries()).sort(([a], [b]) =>
+      a.localeCompare(b)
+    );
+
+    // Se mudou de PENDING_PAYMENT para estado pago/em expedição, baixa o estoque físico e libera a reserva com lock FOR UPDATE
+    if (
+      prevStatus === OrderStatus.PENDING_PAYMENT &&
+      paidTargetStatuses.includes(nextStatus) &&
+      warehouse
+    ) {
+      for (const [variationId, totalQty] of sortedVariationEntries) {
+        const stockRows: any[] = await tx.$queryRaw`
+          SELECT id, "stockPhysical", "stockReservedOrder"
+          FROM "WarehouseStock"
+          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
+          FOR UPDATE
+        `;
+        const stockRow = stockRows?.[0];
+        if (stockRow) {
+          const newPhysical = Math.max(0, Number(stockRow.stockPhysical) - totalQty);
+          const newReserved = Math.max(0, Number(stockRow.stockReservedOrder) - totalQty);
+          await tx.warehouseStock.update({
+            where: { id: stockRow.id },
+            data: {
+              stockPhysical: newPhysical,
+              stockReservedOrder: newReserved,
+            },
+          });
+          await tx.stockMovement.create({
+            data: {
+              warehouseStockId: stockRow.id,
+              type: StockMovementType.SALE_OUT,
+              quantity: -totalQty,
+              balanceAfter: newPhysical,
+              referenceDocument: existing!.id,
+              notes:
+                mode === 'confirm_pix'
+                  ? `Baixa definitiva de estoque via confirmação manual PIX no ERP Admin (Pedido ${existing!.orderNumber}${paymentReference ? `, Ref: ${paymentReference}` : ''})`
+                  : `Baixa definitiva de estoque via aprovação no ERP Admin (Pedido ${existing!.orderNumber})`,
+            },
+          });
+        }
+      }
+
+      await tx.customer.update({
+        where: { id: existing!.customerId },
+        data: {
+          ordersCount: { increment: 1 },
+          ltvTotal: { increment: existing!.grossTotal },
+          lastPurchaseAt: new Date(),
+        },
+      });
+    }
+
+    // Se mudou para CANCELLED a partir de status já pago/expedido, estorna estoque físico e LTV do cliente
+    const wasAlreadyPaid = paidTargetStatuses.includes(prevStatus);
+
+    if (wasAlreadyPaid && nextStatus === OrderStatus.CANCELLED && warehouse) {
+      for (const [variationId, totalQty] of sortedVariationEntries) {
+        const stockRows: any[] = await tx.$queryRaw`
+          SELECT id, "stockPhysical", "stockReservedOrder"
+          FROM "WarehouseStock"
+          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
+          FOR UPDATE
+        `;
+        const stockRow = stockRows?.[0];
+        if (stockRow) {
+          const newPhysical = Number(stockRow.stockPhysical) + totalQty;
+          await tx.warehouseStock.update({
+            where: { id: stockRow.id },
+            data: { stockPhysical: newPhysical },
+          });
+          await tx.stockMovement.create({
+            data: {
+              warehouseStockId: stockRow.id,
+              type: StockMovementType.RETURN_IN_QA,
+              quantity: totalQty,
+              balanceAfter: newPhysical,
+              referenceDocument: existing!.id,
+              notes: `Estorno automático de estoque por cancelamento/reembolso de pedido pago (${existing!.orderNumber})`,
+            },
+          });
+        }
+      }
+
+      const currentCustomer = await tx.customer.findUnique({
+        where: { id: existing!.customerId },
+        select: { ordersCount: true, ltvTotal: true },
+      });
+      if (currentCustomer) {
+        await tx.customer.update({
+          where: { id: existing!.customerId },
+          data: {
+            ordersCount: Math.max(0, Number(currentCustomer.ordersCount || 0) - 1),
+            ltvTotal: Math.max(
+              0,
+              Number(currentCustomer.ltvTotal || 0) - Number(existing!.grossTotal || 0)
+            ),
+          },
+        });
+      }
+    }
+
+    // Se mudou para CANCELLED a partir de PENDING_PAYMENT, libera reserva com lock FOR UPDATE
+    if (
+      prevStatus === OrderStatus.PENDING_PAYMENT &&
+      nextStatus === OrderStatus.CANCELLED &&
+      warehouse
+    ) {
+      for (const [variationId, totalQty] of sortedVariationEntries) {
+        const stockRows: any[] = await tx.$queryRaw`
+          SELECT id, "stockPhysical", "stockReservedOrder"
+          FROM "WarehouseStock"
+          WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
+          FOR UPDATE
+        `;
+        const stockRow = stockRows?.[0];
+        if (stockRow) {
+          const newReserved = Math.max(0, Number(stockRow.stockReservedOrder) - totalQty);
+          await tx.warehouseStock.update({
+            where: { id: stockRow.id },
+            data: { stockReservedOrder: newReserved },
+          });
+          await tx.stockMovement.create({
+            data: {
+              warehouseStockId: stockRow.id,
+              type: StockMovementType.RESERVE_RELEASE,
+              quantity: totalQty,
+              balanceAfter: Number(stockRow.stockPhysical),
+              referenceDocument: existing!.id,
+              notes: `Liberação de reserva por cancelamento no ERP Admin (Pedido ${existing!.orderNumber})`,
+            },
+          });
+        }
+      }
+    }
+
+    const updateData: any = { status: nextStatus };
+
+    if (trackingCode !== undefined) {
+      updateData.trackingCode = trackingCode;
+    }
+
+    if (nextStatus === OrderStatus.PAID) {
+      if (!lockedPaidAt) {
+        updateData.paidAt = new Date();
+      }
+      updateData.paymentStatus = 'APPROVED';
+      if (paymentReference) {
+        updateData.paymentId = paymentReference;
+      }
+    } else if (nextStatus === OrderStatus.PACKED) {
+      updateData.labelPrintedAt = new Date();
+    } else if (nextStatus === OrderStatus.SHIPPED && !existing!.shippedAt) {
+      updateData.shippedAt = new Date();
+    } else if (nextStatus === OrderStatus.DELIVERED && !existing!.deliveredAt) {
+      updateData.deliveredAt = new Date();
+    } else if (nextStatus === OrderStatus.CANCELLED && !existing!.cancelledAt) {
+      updateData.cancelledAt = new Date();
+      updateData.paymentStatus = wasAlreadyPaid ? 'REFUNDED' : 'CANCELLED';
+    }
+
+    const ord = await tx.order.update({
+      where: { id: existing!.id },
+      data: updateData,
+    });
+
+    // Atualizar ou criar pacote de rastreio se trackingCode foi fornecido
+    const resolvedTracking = trackingCode || ord.trackingCode;
+    if (resolvedTracking && mode === 'status_update') {
+      const pkgStatus =
+        nextStatus === OrderStatus.DELIVERED
+          ? 'DELIVERED'
+          : nextStatus === OrderStatus.SHIPPED
+          ? 'IN_TRANSIT'
+          : 'POSTED';
+
+      if (existing!.packages && existing!.packages.length > 0) {
+        const prevEvents = Array.isArray(existing!.packages[0].eventsJson)
+          ? (existing!.packages[0].eventsJson as any[])
+          : [];
+        const nextEvents = [
+          {
+            timestamp: new Date().toISOString(),
+            location: 'CD Principal SAGAS - São Paulo/SP',
+            description: `Status atualizado para ${nextStatus} (${resolvedTracking})`,
+            notifiedCustomer: false,
+          },
+          ...prevEvents,
+        ];
+        await tx.shipmentPackage.update({
+          where: { id: existing!.packages[0].id },
+          data: {
+            trackingCode: resolvedTracking,
+            carrierName,
+            currentStatus: pkgStatus,
+            eventsJson: nextEvents,
+            ...(nextStatus === OrderStatus.DELIVERED ? { deliveredAt: new Date() } : {}),
+          },
+        });
+      } else {
+        await tx.shipmentPackage.create({
+          data: {
+            orderId: ord.id,
+            carrierName,
+            trackingCode: resolvedTracking,
+            packageIndex: 1,
+            currentStatus: pkgStatus,
+            eventsJson: [
+              {
+                timestamp: new Date().toISOString(),
+                location: 'CD Principal SAGAS - São Paulo/SP',
+                description: `Status atualizado para ${nextStatus} (${resolvedTracking})`,
+                notifiedCustomer: false,
+              },
+            ],
+          },
+        });
+      }
+    }
+
+    const effectivePaymentReference =
+      paymentReference !== undefined ? paymentReference : ord.paymentId || null;
+
+    await tx.auditLog.create({
+      data: {
+        tenantId: existing!.tenantId,
+        actorUserId: actorUserId && actorUserId !== 'internal-service' ? actorUserId : null,
+        entityName: 'Order',
+        entityId: ord.id,
+        action:
+          mode === 'confirm_pix' ? 'ADMIN_ORDER_PIX_CONFIRM' : 'ADMIN_ORDER_STATUS_UPDATE',
+        beforeState: {
+          status: prevStatus,
+          paymentStatus: lockedPaymentStatus || null,
+          trackingCode: existing!.trackingCode,
+        },
+        afterState: {
+          status: ord.status,
+          paymentStatus: ord.paymentStatus || null,
+          paidAt: ord.paidAt ? ord.paidAt.toISOString() : null,
+          trackingCode: ord.trackingCode,
+          ...(effectivePaymentReference !== null && effectivePaymentReference !== undefined
+            ? { paymentReference: effectivePaymentReference }
+            : {}),
+        },
+      },
+    });
+
+    return { order: ord, idempotent: prevStatus === nextStatus && nextStatus === OrderStatus.PAID };
+  });
+}
+
+// ============================================================================
 // 3. PUT /api/admin/orders/:id/status - Atualizar status e rastreio do pedido
 // ============================================================================
 router.put('/orders/:id/status', async (req: Request, res: Response, next: NextFunction) => {
   try {
     const { id } = req.params;
-    const { status, trackingCode, carrierName = 'Correios SEDEX' } = req.body;
+    const { status, trackingCode, carrierName = 'Correios SEDEX', paymentReference } = req.body;
     const validOrderStatuses = Object.values(OrderStatus) as string[];
 
     if (status !== undefined && (typeof status !== 'string' || !validOrderStatuses.includes(status))) {
@@ -305,351 +807,16 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
       });
     }
 
-    let existing = await prisma.order.findUnique({
-      where: { id },
-      include: { items: true, customer: true, packages: true },
-    });
+    const normalizedRef = normalizePaymentReference(paymentReference);
 
-    if (!existing) {
-      existing = await prisma.order.findFirst({
-        where: { orderNumber: id },
-        include: { items: true, customer: true, packages: true },
-      });
-    }
-
-    if (!existing) {
-      return res.status(404).json({
-        success: false,
-        error: 'NotFoundError',
-        message: 'Pedido não encontrado.',
-      });
-    }
-
-    const warehouse =
-      (await prisma.warehouse.findFirst({ where: { code: 'CD-SP-01' } })) ||
-      (await prisma.warehouse.findFirst());
-
-    const paidTargetStatuses: OrderStatus[] = [
-      OrderStatus.PAID,
-      OrderStatus.PICKING,
-      OrderStatus.CHECKED,
-      OrderStatus.PACKED,
-      OrderStatus.SHIPPED,
-      OrderStatus.OUT_FOR_DELIVERY,
-      OrderStatus.DELIVERED,
-    ];
-
-    const expeditionStatuses: OrderStatus[] = [
-      OrderStatus.PICKING,
-      OrderStatus.CHECKED,
-      OrderStatus.PACKED,
-      OrderStatus.SHIPPED,
-      OrderStatus.OUT_FOR_DELIVERY,
-      OrderStatus.DELIVERED,
-    ];
-
-    const updated = await prisma.$transaction(async (tx) => {
-      // Lock exclusivo na linha do pedido para prevenir race conditions em transições concorrentes
-      const lockedOrders: Array<{
-        id: string;
-        status: OrderStatus;
-        paidAt?: Date | null;
-        paymentStatus?: string | null;
-      }> = await tx.$queryRaw`
-        SELECT id, status, "paidAt", "paymentStatus" FROM "Order" WHERE id = ${existing!.id} FOR UPDATE
-      `;
-      if (!lockedOrders || lockedOrders.length === 0) {
-        const err: any = new Error('Pedido não encontrado.');
-        err.statusCode = 404;
-        err.name = 'NotFoundError';
-        throw err;
-      }
-
-      const prevStatus = lockedOrders[0].status;
-      const lockedPaidAt = lockedOrders[0].paidAt !== undefined ? lockedOrders[0].paidAt : existing!.paidAt;
-      const lockedPaymentStatus =
-        lockedOrders[0].paymentStatus !== undefined ? lockedOrders[0].paymentStatus : existing!.paymentStatus;
-      const nextStatus = (status as OrderStatus) || prevStatus;
-
-      // Bloqueio 409: não permitir separar, imprimir etiqueta ou expedir sem pagamento confirmado
-      const isUnpaidPending =
-        prevStatus === OrderStatus.PENDING_PAYMENT &&
-        !lockedPaidAt &&
-        lockedPaymentStatus !== 'APPROVED';
-
-      if (isUnpaidPending && expeditionStatuses.includes(nextStatus)) {
-        const err: any = new Error(
-          'Pagamento não confirmado. Confirme o pagamento (PAID) antes de separar, imprimir etiqueta ou expedir o pedido.'
-        );
-        err.statusCode = 409;
-        err.name = 'PaymentRequiredError';
-        throw err;
-      }
-
-      // Impor transições de estado válidas
-      if (
-        (prevStatus === OrderStatus.CANCELLED || prevStatus === OrderStatus.RETURNED) &&
-        nextStatus !== prevStatus
-      ) {
-        const err: any = new Error(
-          `Não é permitido alterar o status de um pedido ${prevStatus} para ${nextStatus}.`
-        );
-        err.statusCode = 400;
-        err.name = 'InvalidStatusError';
-        throw err;
-      }
-      if (
-        nextStatus === OrderStatus.PENDING_PAYMENT &&
-        prevStatus !== OrderStatus.PENDING_PAYMENT
-      ) {
-        const err: any = new Error(
-          `Não é permitido retornar um pedido ${prevStatus} para PENDING_PAYMENT.`
-        );
-        err.statusCode = 400;
-        err.name = 'InvalidStatusError';
-        throw err;
-      }
-
-      // Agregar itens por variationId ordenados para evitar deadlocks e múltiplas atualizações na mesma linha
-      const qtyByVariation = new Map<string, number>();
-      for (const item of existing!.items || []) {
-        qtyByVariation.set(
-          item.variationId,
-          (qtyByVariation.get(item.variationId) || 0) + Number(item.quantity || 0)
-        );
-      }
-      const sortedVariationEntries = Array.from(qtyByVariation.entries()).sort(([a], [b]) =>
-        a.localeCompare(b)
-      );
-
-      // Se mudou de PENDING_PAYMENT para estado pago/em expedição, baixa o estoque físico e libera a reserva com lock FOR UPDATE
-      if (
-        prevStatus === OrderStatus.PENDING_PAYMENT &&
-        paidTargetStatuses.includes(nextStatus) &&
-        warehouse
-      ) {
-        for (const [variationId, totalQty] of sortedVariationEntries) {
-          const stockRows: any[] = await tx.$queryRaw`
-            SELECT id, "stockPhysical", "stockReservedOrder"
-            FROM "WarehouseStock"
-            WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
-            FOR UPDATE
-          `;
-          const stockRow = stockRows?.[0];
-          if (stockRow) {
-            const newPhysical = Math.max(0, Number(stockRow.stockPhysical) - totalQty);
-            const newReserved = Math.max(0, Number(stockRow.stockReservedOrder) - totalQty);
-            await tx.warehouseStock.update({
-              where: { id: stockRow.id },
-              data: {
-                stockPhysical: newPhysical,
-                stockReservedOrder: newReserved,
-              },
-            });
-            await tx.stockMovement.create({
-              data: {
-                warehouseStockId: stockRow.id,
-                type: StockMovementType.SALE_OUT,
-                quantity: -totalQty,
-                balanceAfter: newPhysical,
-                referenceDocument: existing!.id,
-                notes: `Baixa definitiva de estoque via aprovação no ERP Admin (Pedido ${existing!.orderNumber})`,
-              },
-            });
-          }
-        }
-
-        await tx.customer.update({
-          where: { id: existing!.customerId },
-          data: {
-            ordersCount: { increment: 1 },
-            ltvTotal: { increment: existing!.grossTotal },
-            lastPurchaseAt: new Date(),
-          },
-        });
-      }
-
-      // Se mudou para CANCELLED a partir de status já pago/expedido, estorna estoque físico e LTV do cliente
-      const paidStatuses: OrderStatus[] = [
-        OrderStatus.PAID,
-        OrderStatus.PICKING,
-        OrderStatus.CHECKED,
-        OrderStatus.PACKED,
-        OrderStatus.SHIPPED,
-        OrderStatus.OUT_FOR_DELIVERY,
-        OrderStatus.DELIVERED,
-      ];
-      const wasAlreadyPaid = paidStatuses.includes(prevStatus);
-
-      if (wasAlreadyPaid && nextStatus === OrderStatus.CANCELLED && warehouse) {
-        for (const [variationId, totalQty] of sortedVariationEntries) {
-          const stockRows: any[] = await tx.$queryRaw`
-            SELECT id, "stockPhysical", "stockReservedOrder"
-            FROM "WarehouseStock"
-            WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
-            FOR UPDATE
-          `;
-          const stockRow = stockRows?.[0];
-          if (stockRow) {
-            const newPhysical = Number(stockRow.stockPhysical) + totalQty;
-            await tx.warehouseStock.update({
-              where: { id: stockRow.id },
-              data: { stockPhysical: newPhysical },
-            });
-            await tx.stockMovement.create({
-              data: {
-                warehouseStockId: stockRow.id,
-                type: StockMovementType.RETURN_IN_QA,
-                quantity: totalQty,
-                balanceAfter: newPhysical,
-                referenceDocument: existing!.id,
-                notes: `Estorno automático de estoque por cancelamento/reembolso de pedido pago (${existing!.orderNumber})`,
-              },
-            });
-          }
-        }
-
-        const currentCustomer = await tx.customer.findUnique({
-          where: { id: existing!.customerId },
-          select: { ordersCount: true, ltvTotal: true },
-        });
-        if (currentCustomer) {
-          await tx.customer.update({
-            where: { id: existing!.customerId },
-            data: {
-              ordersCount: Math.max(0, Number(currentCustomer.ordersCount || 0) - 1),
-              ltvTotal: Math.max(0, Number(currentCustomer.ltvTotal || 0) - Number(existing!.grossTotal || 0)),
-            },
-          });
-        }
-      }
-
-      // Se mudou para CANCELLED a partir de PENDING_PAYMENT, libera reserva com lock FOR UPDATE
-      if (
-        prevStatus === OrderStatus.PENDING_PAYMENT &&
-        nextStatus === OrderStatus.CANCELLED &&
-        warehouse
-      ) {
-        for (const [variationId, totalQty] of sortedVariationEntries) {
-          const stockRows: any[] = await tx.$queryRaw`
-            SELECT id, "stockPhysical", "stockReservedOrder"
-            FROM "WarehouseStock"
-            WHERE "warehouseId" = ${warehouse.id} AND "variationId" = ${variationId}
-            FOR UPDATE
-          `;
-          const stockRow = stockRows?.[0];
-          if (stockRow) {
-            const newReserved = Math.max(0, Number(stockRow.stockReservedOrder) - totalQty);
-            await tx.warehouseStock.update({
-              where: { id: stockRow.id },
-              data: { stockReservedOrder: newReserved },
-            });
-            await tx.stockMovement.create({
-              data: {
-                warehouseStockId: stockRow.id,
-                type: StockMovementType.RESERVE_RELEASE,
-                quantity: totalQty,
-                balanceAfter: Number(stockRow.stockPhysical),
-                referenceDocument: existing!.id,
-                notes: `Liberação de reserva por cancelamento no ERP Admin (Pedido ${existing!.orderNumber})`,
-              },
-            });
-          }
-        }
-      }
-
-      const updateData: any = { status: nextStatus };
-
-      if (trackingCode !== undefined) {
-        updateData.trackingCode = trackingCode;
-      }
-
-      if (nextStatus === OrderStatus.PAID && !existing!.paidAt) {
-        updateData.paidAt = new Date();
-        updateData.paymentStatus = 'APPROVED';
-      } else if (nextStatus === OrderStatus.PACKED) {
-        updateData.labelPrintedAt = new Date();
-      } else if (nextStatus === OrderStatus.SHIPPED && !existing!.shippedAt) {
-        updateData.shippedAt = new Date();
-      } else if (nextStatus === OrderStatus.DELIVERED && !existing!.deliveredAt) {
-        updateData.deliveredAt = new Date();
-      } else if (nextStatus === OrderStatus.CANCELLED && !existing!.cancelledAt) {
-        updateData.cancelledAt = new Date();
-        updateData.paymentStatus = wasAlreadyPaid ? 'REFUNDED' : 'CANCELLED';
-      }
-
-      const ord = await tx.order.update({
-        where: { id: existing!.id },
-        data: updateData,
-      });
-
-      // Atualizar ou criar pacote de rastreio se trackingCode foi fornecido
-      const resolvedTracking = trackingCode || ord.trackingCode;
-      if (resolvedTracking) {
-        const pkgStatus =
-          nextStatus === OrderStatus.DELIVERED
-            ? 'DELIVERED'
-            : nextStatus === OrderStatus.SHIPPED
-            ? 'IN_TRANSIT'
-            : 'POSTED';
-
-        if (existing!.packages && existing!.packages.length > 0) {
-          const prevEvents = Array.isArray(existing!.packages[0].eventsJson)
-            ? (existing!.packages[0].eventsJson as any[])
-            : [];
-          const nextEvents = [
-            {
-              timestamp: new Date().toISOString(),
-              location: 'CD Principal SAGAS - São Paulo/SP',
-              description: `Status atualizado para ${nextStatus} (${resolvedTracking})`,
-              notifiedCustomer: false,
-            },
-            ...prevEvents,
-          ];
-          await tx.shipmentPackage.update({
-            where: { id: existing!.packages[0].id },
-            data: {
-              trackingCode: resolvedTracking,
-              carrierName,
-              currentStatus: pkgStatus,
-              eventsJson: nextEvents,
-              ...(nextStatus === OrderStatus.DELIVERED ? { deliveredAt: new Date() } : {}),
-            },
-          });
-        } else {
-          await tx.shipmentPackage.create({
-            data: {
-              orderId: ord.id,
-              carrierName,
-              trackingCode: resolvedTracking,
-              packageIndex: 1,
-              currentStatus: pkgStatus,
-              eventsJson: [
-                {
-                  timestamp: new Date().toISOString(),
-                  location: 'CD Principal SAGAS - São Paulo/SP',
-                  description: `Status atualizado para ${nextStatus} (${resolvedTracking})`,
-                  notifiedCustomer: false,
-                },
-              ],
-            },
-          });
-        }
-      }
-
-      await tx.auditLog.create({
-        data: {
-          tenantId: existing!.tenantId,
-          actorUserId: (req as any).user?.id && (req as any).user.id !== 'internal-service' ? (req as any).user.id : null,
-          entityName: 'Order',
-          entityId: ord.id,
-          action: 'ADMIN_ORDER_STATUS_UPDATE',
-          beforeState: { status: prevStatus, trackingCode: existing!.trackingCode },
-          afterState: { status: ord.status, trackingCode: ord.trackingCode },
-        },
-      });
-
-      return ord;
+    const { order: updated } = await updateOrderStatusAtomic({
+      orderIdOrNumber: id,
+      status: status as OrderStatus | undefined,
+      trackingCode,
+      carrierName,
+      paymentReference: normalizedRef,
+      actorUserId: (req as any).user?.id,
+      mode: 'status_update',
     });
 
     // Estrutura preparada para Webhook / E-mail Transacional ao Cliente (Fase 2) — sem PII no log
@@ -664,6 +831,8 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
         id: updated.id,
         orderNumber: updated.orderNumber,
         status: updated.status,
+        paymentStatus: updated.paymentStatus || null,
+        paymentReference: normalizedRef || updated.paymentId || null,
         trackingCode: updated.trackingCode,
         paidAt: updated.paidAt,
         labelPrintedAt: updated.labelPrintedAt,
@@ -681,11 +850,76 @@ router.put('/orders/:id/status', async (req: Request, res: Response, next: NextF
           'Pagamento não confirmado. Confirme o pagamento (PAID) antes de separar, imprimir etiqueta ou expedir o pedido.',
       });
     }
-    if (error?.statusCode === 400 || error?.name === 'InvalidStatusError') {
+    if (
+      error?.statusCode === 400 ||
+      error?.name === 'InvalidStatusError' ||
+      error?.name === 'ValidationError'
+    ) {
       return res.status(400).json({
         success: false,
-        error: 'InvalidStatusError',
+        error: error.name || 'InvalidStatusError',
         message: error.message || 'Transição de status inválida.',
+      });
+    }
+    if (error?.statusCode === 404 || error?.name === 'NotFoundError') {
+      return res.status(404).json({
+        success: false,
+        error: 'NotFoundError',
+        message: error.message || 'Pedido não encontrado.',
+      });
+    }
+    next(error);
+  }
+});
+
+// ============================================================================
+// 3b. POST /api/admin/orders/:id/confirm-pix - Confirmação manual atômica de PIX
+// ============================================================================
+router.post('/orders/:id/confirm-pix', async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const { id } = req.params;
+    const normalizedRef = normalizePaymentReference(req.body?.paymentReference);
+
+    const { order: updated, idempotent } = await updateOrderStatusAtomic({
+      orderIdOrNumber: id,
+      paymentReference: normalizedRef,
+      actorUserId: (req as any).user?.id,
+      mode: 'confirm_pix',
+    });
+
+    console.log(
+      `[PIX Manual Confirmed] Pedido ${updated.orderNumber}: Status=${updated.status}, Idempotent=${idempotent}`
+    );
+
+    return res.status(200).json({
+      success: true,
+      idempotent,
+      message: idempotent
+        ? `Pagamento PIX do pedido ${updated.orderNumber} já estava confirmado.`
+        : `Pagamento PIX do pedido ${updated.orderNumber} confirmado com sucesso.`,
+      data: {
+        id: updated.id,
+        orderNumber: updated.orderNumber,
+        status: updated.status,
+        paymentStatus: updated.paymentStatus || 'APPROVED',
+        paymentReference: normalizedRef || updated.paymentId || null,
+        trackingCode: updated.trackingCode,
+        paidAt: updated.paidAt,
+        labelPrintedAt: updated.labelPrintedAt,
+        shippedAt: updated.shippedAt,
+        deliveredAt: updated.deliveredAt,
+      },
+    });
+  } catch (error: any) {
+    if (
+      error?.statusCode === 400 ||
+      error?.name === 'InvalidStatusError' ||
+      error?.name === 'ValidationError'
+    ) {
+      return res.status(400).json({
+        success: false,
+        error: error.name || 'ValidationError',
+        message: error.message || 'Não foi possível confirmar o pagamento PIX.',
       });
     }
     if (error?.statusCode === 404 || error?.name === 'NotFoundError') {

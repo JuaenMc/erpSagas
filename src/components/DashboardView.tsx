@@ -14,6 +14,8 @@ import {
   ChevronDown,
   ChevronRight,
   ShoppingBag,
+  FileText,
+  XCircle,
 } from 'lucide-react';
 import {
   Product,
@@ -39,6 +41,13 @@ interface DashboardViewProps {
 type QuickPeriod = 'hoje' | '7d' | '30d';
 type ChannelFilter = 'ALL' | MarketplaceChannel;
 
+interface FiscalSummaryDto {
+  nfeToday: number;
+  nfePending: number;
+  nfeRejected: number;
+  nfeAuthorizedTotal: number;
+}
+
 interface AdminStatsDto {
   totalRevenue: number;
   paidRevenue: number;
@@ -56,6 +65,7 @@ interface AdminStatsDto {
   averageTicket: number;
   totalProductsCount: number;
   totalPhysicalStock: number;
+  fiscalSummary?: FiscalSummaryDto;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -71,9 +81,19 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [expandedProductRow, setExpandedProductRow] = useState<string | null>(null);
   const [dailyGoal] = useState<number>(8500);
   const [dbStats, setDbStats] = useState<AdminStatsDto | null>(null);
+  const [statsLoading, setStatsLoading] = useState<boolean>(true);
+
+  const ordersSyncKey = useMemo(
+    () =>
+      orders
+        .map((o) => `${o.id}:${o.backendStatus || o.status}:${o.nfeStatus || ''}:${o.nfeKey ? '1' : '0'}`)
+        .join('|'),
+    [orders]
+  );
 
   useEffect(() => {
     let mounted = true;
+    setStatsLoading(true);
     apiClient
       .get<{ success: boolean; data: AdminStatsDto }>('/api/admin/stats')
       .then((res) => {
@@ -83,11 +103,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       })
       .catch(() => {
         // Fallback para cálculo direto sobre os arrays reais carregados da API
+      })
+      .finally(() => {
+        if (mounted) {
+          setStatsLoading(false);
+        }
       });
     return () => {
       mounted = false;
     };
-  }, [orders.length, products.length]);
+  }, [ordersSyncKey, products.length]);
 
   // Filtrar pedidos reais por período e canal (sem multiplicadores fictícios)
   const filteredOrders = useMemo(() => {
@@ -510,6 +535,85 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             >
               + Novo Produto
             </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Card Real Fiscal — NF-e hoje / pendentes / rejeitadas (Neon /api/admin/stats) */}
+      <div className="bg-white border border-stone-200 rounded-2xl p-5 shadow-xs space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-stone-200">
+          <div>
+            <h3 className="font-extrabold text-stone-900 text-base flex items-center gap-2">
+              <FileText className="w-4 h-4 text-[#E4602C]" />
+              <span>Painel Fiscal — NF-e (Hoje / Pendentes / Rejeitadas)</span>
+            </h3>
+            <p className="text-xs text-stone-500 mt-0.5">
+              Contadores reais consultados diretamente no banco Neon via /api/admin/stats
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setActiveTab('logistics')}
+            className="self-start sm:self-auto px-3.5 py-1.5 rounded-xl bg-stone-900 hover:bg-stone-800 text-white text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+          >
+            <FileText className="w-3.5 h-3.5" />
+            <span>Gerenciar NF-e & Pedidos</span>
+          </button>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div className="p-3.5 rounded-xl bg-emerald-50/70 border border-emerald-200">
+            <div className="flex items-center justify-between text-xs font-bold text-emerald-800">
+              <span>NF-e Hoje</span>
+              <CheckCircle2 className="w-4 h-4 text-emerald-600" />
+            </div>
+            <p className="text-2xl font-black text-emerald-950 mt-1.5">
+              {statsLoading && !dbStats?.fiscalSummary ? '—' : dbStats?.fiscalSummary?.nfeToday ?? 0}
+            </p>
+            <span className="text-[11px] text-emerald-700 font-medium">
+              Autorizadas hoje na SEFAZ
+            </span>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-amber-50/70 border border-amber-200">
+            <div className="flex items-center justify-between text-xs font-bold text-amber-800">
+              <span>NF-e Pendentes</span>
+              <Clock className="w-4 h-4 text-amber-600" />
+            </div>
+            <p className="text-2xl font-black text-amber-950 mt-1.5">
+              {statsLoading && !dbStats?.fiscalSummary ? '—' : dbStats?.fiscalSummary?.nfePending ?? 0}
+            </p>
+            <span className="text-[11px] text-amber-800 font-medium">
+              Pedidos pagos sem NF-e emitida
+            </span>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-rose-50/70 border border-rose-200">
+            <div className="flex items-center justify-between text-xs font-bold text-rose-800">
+              <span>NF-e Rejeitadas</span>
+              <XCircle className="w-4 h-4 text-rose-600" />
+            </div>
+            <p className="text-2xl font-black text-rose-950 mt-1.5">
+              {statsLoading && !dbStats?.fiscalSummary ? '—' : dbStats?.fiscalSummary?.nfeRejected ?? 0}
+            </p>
+            <span className="text-[11px] text-rose-700 font-medium">
+              Requerem ajuste e reenvio
+            </span>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-stone-50 border border-stone-200">
+            <div className="flex items-center justify-between text-xs font-bold text-stone-700">
+              <span>Total Autorizadas</span>
+              <FileText className="w-4 h-4 text-stone-500" />
+            </div>
+            <p className="text-2xl font-black text-stone-900 mt-1.5">
+              {statsLoading && !dbStats?.fiscalSummary
+                ? '—'
+                : dbStats?.fiscalSummary?.nfeAuthorizedTotal ?? 0}
+            </p>
+            <span className="text-[11px] text-stone-500 font-medium">
+              Histórico total no Neon
+            </span>
           </div>
         </div>
       </div>
