@@ -29,8 +29,6 @@ import cartRouter from './routes/cart';
 import favoritesRouter from './routes/favorites';
 import paymentRouter from './routes/payment';
 import agentApiRouter from './routes/agent-api';
-import mediaRouter from './routes/media';
-import integrationsRouter from './routes/integrations';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -109,6 +107,8 @@ app.use(
   })
 );
 
+app.use(express.json({ limit: '512kb' }));
+
 // ============================================================================
 // 2. RATE LIMITING POR IP EM MEMÓRIA (300 requisições / 15 minutos)
 // ============================================================================
@@ -120,11 +120,6 @@ const globalLimiter = rateLimit({
   legacyHeaders: false,
 });
 app.use('/api', globalLimiter);
-
-// Upload de mídia com parser dedicado de 8MB montado antes do limite global de 512KB
-app.use('/api/media', mediaRouter);
-
-app.use(express.json({ limit: '512kb' }));
 
 // ============================================================================
 // 3. MIDDLEWARE DE AUTENTICAÇÃO POR API KEY OU JWT ADMIN PARA ROTAS SENSÍVEIS
@@ -255,7 +250,6 @@ app.use('/api/addresses', addressesRouter);
 app.use('/api/cart', cartRouter);
 app.use('/api/favorites', favoritesRouter);
 app.use('/api/payment', paymentRouter);
-app.use('/api/integrations', integrationsRouter);
 app.use('/api/v2/agent', agentApiRouter);
 
 // ============================================================================
@@ -271,7 +265,7 @@ app.use((req: Request, res: Response) => {
 
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   console.error('[API Error]:', err?.name || 'InternalServerError');
-  const statusCode = err.statusCode || err.status || 500;
+  const statusCode = err.statusCode || 500;
   res.status(statusCode).json({
     success: false,
     error: statusCode >= 500 ? 'InternalServerError' : (err.name || 'RequestError'),
