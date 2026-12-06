@@ -15,6 +15,7 @@ import {
   couponRateLimiter,
 } from './middleware/rateLimiters';
 import { recordSecurityAudit } from './services/auditService';
+import { prisma } from './db';
 import productsRouter from './routes/products';
 import ordersRouter from './routes/orders';
 import couponsRouter from './routes/coupons';
@@ -28,6 +29,8 @@ import cartRouter from './routes/cart';
 import favoritesRouter from './routes/favorites';
 import paymentRouter from './routes/payment';
 import agentApiRouter from './routes/agent-api';
+import mediaRouter from './routes/media';
+import integrationsRouter from './routes/integrations';
 
 const app = express();
 const PORT = process.env.PORT || 3001;
@@ -58,6 +61,13 @@ const allowedOrigins = [
   'https://erpsagas.onrender.com',
   'https://erp-sagas.vercel.app',
 ];
+if (process.env.CORS_ORIGINS) {
+  for (const origin of process.env.CORS_ORIGINS.split(',').map((item) => item.trim()).filter(Boolean)) {
+    if (!allowedOrigins.includes(origin)) {
+      allowedOrigins.push(origin);
+    }
+  }
+}
 if (process.env.NODE_ENV !== 'production') {
   allowedOrigins.push(
     'http://localhost:3000',
@@ -99,8 +109,6 @@ app.use(
   })
 );
 
-app.use(express.json({ limit: '512kb' }));
-
 // ============================================================================
 // 2. RATE LIMITING POR IP EM MEMÓRIA (300 requisições / 15 minutos)
 // ============================================================================
@@ -112,6 +120,11 @@ const globalLimiter = rateLimit({
   legacyHeaders: false,
 });
 app.use('/api', globalLimiter);
+
+// Upload de mídia com parser dedicado de 8MB montado antes do limite global de 512KB
+app.use('/api/media', mediaRouter);
+
+app.use(express.json({ limit: '512kb' }));
 
 // ============================================================================
 // 3. MIDDLEWARE DE AUTENTICAÇÃO POR API KEY OU JWT ADMIN PARA ROTAS SENSÍVEIS
@@ -140,11 +153,44 @@ app.use((req: Request, res: Response, next: NextFunction) => {
 // ============================================================================
 // 5. HEALTHCHECK
 // ============================================================================
-app.get('/api/health', (_req: Request, res: Response) => {
+app.get('/api/health', async (_req: Request, res: Response) => {
+  let db: 'ok' | 'error' = 'error';
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    db = 'ok';
+  } catch {
+    db = 'error';
+  }
+
+  const rawNfeEnv = process.env.NFE_ENV?.trim();
+  const nfeEnv =
+    rawNfeEnv === 'production' || rawNfeEnv === 'homologation'
+      ? rawNfeEnv
+      : 'unconfigured';
+
+  const driveConfigured = Boolean(
+    process.env.GOOGLE_SERVICE_ACCOUNT_JSON?.trim() &&
+      process.env.DRIVE_FOLDER_ID?.trim()
+  );
+
+  const explicitPixMode = process.env.PIX_MODE?.trim().toLowerCase();
+  const pixMode =
+    explicitPixMode === 'static' ||
+    explicitPixMode === 'mercadopago' ||
+    explicitPixMode === 'hybrid'
+      ? explicitPixMode
+      : process.env.MERCADOPAGO_ACCESS_TOKEN?.trim()
+        ? 'mercadopago'
+        : 'static';
+
   res.status(200).json({
     status: 'ok',
     service: 'sagas.moda ERP Omnichannel API',
     timestamp: new Date().toISOString(),
+    db,
+    nfeEnv,
+    driveConfigured,
+    pixMode,
   });
 });
 
@@ -209,6 +255,7 @@ app.use('/api/addresses', addressesRouter);
 app.use('/api/cart', cartRouter);
 app.use('/api/favorites', favoritesRouter);
 app.use('/api/payment', paymentRouter);
+app.use('/api/integrations', integrationsRouter);
 app.use('/api/v2/agent', agentApiRouter);
 
 // ============================================================================
@@ -224,7 +271,7 @@ app.use((req: Request, res: Response) => {
 
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   console.error('[API Error]:', err?.name || 'InternalServerError');
-  const statusCode = err.statusCode || 500;
+  const statusCode = err.statusCode || err.status || 500;
   res.status(statusCode).json({
     success: false,
     error: statusCode >= 500 ? 'InternalServerError' : (err.name || 'RequestError'),

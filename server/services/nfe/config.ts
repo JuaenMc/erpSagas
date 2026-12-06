@@ -1,9 +1,128 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import type { NFeCsosn } from './types';
 
 let dotenvLoaded = false;
+
+interface DecodedPfxCache {
+  sha256: string;
+  filePath: string;
+}
+
+let decodedPfxCache: DecodedPfxCache | null = null;
+let pfxExitCleanupRegistered = false;
+
+function safeRemoveTempPfx(filePath: string): void {
+  try {
+    if (fs.existsSync(filePath)) {
+      const stat = fs.statSync(filePath);
+      if (stat.isFile() && stat.size > 0) {
+        fs.writeFileSync(filePath, Buffer.alloc(stat.size, 0));
+      }
+      fs.unlinkSync(filePath);
+    }
+  } catch {
+    // Ignora falhas de limpeza no encerramento para não derrubar o processo
+  }
+}
+
+/**
+ * Remove com segurança o arquivo temporário `.pfx` decodificado de `NFE_PFX_BASE64`.
+ */
+export function cleanupDecodedPfxTempFile(): void {
+  if (!decodedPfxCache) return;
+  const target = decodedPfxCache.filePath;
+  decodedPfxCache = null;
+  safeRemoveTempPfx(target);
+}
+
+function registerPfxExitCleanup(): void {
+  if (pfxExitCleanupRegistered) return;
+  pfxExitCleanupRegistered = true;
+  process.once('exit', () => {
+    cleanupDecodedPfxTempFile();
+  });
+}
+
+function decodePfxBase64ToTempFile(rawBase64: string): string {
+  const sanitized = rawBase64.replace(/\s+/g, '');
+  if (!sanitized || sanitized.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(sanitized)) {
+    throw new Error(
+      'NFE_PFX_BASE64 inválido: esperado conteúdo base64 válido do certificado A1 (.pfx).'
+    );
+  }
+
+  const pfxBuffer = Buffer.from(sanitized, 'base64');
+  if (pfxBuffer.length === 0) {
+    throw new Error(
+      'NFE_PFX_BASE64 inválido: conteúdo decodificado está vazio.'
+    );
+  }
+
+  const digest = crypto.createHash('sha256').update(pfxBuffer).digest('hex');
+
+  if (decodedPfxCache && decodedPfxCache.sha256 === digest && fs.existsSync(decodedPfxCache.filePath)) {
+    try {
+      fs.chmodSync(decodedPfxCache.filePath, 0o600);
+    } catch {
+      // Ignora em sistemas de arquivos sem suporte POSIX chmod
+    }
+    return decodedPfxCache.filePath;
+  }
+
+  if (decodedPfxCache) {
+    safeRemoveTempPfx(decodedPfxCache.filePath);
+    decodedPfxCache = null;
+  }
+
+  const tempFilePath = path.join(
+    os.tmpdir(),
+    `sagas-nfe-cert-${process.pid}-${digest.slice(0, 12)}.pfx`
+  );
+
+  fs.writeFileSync(tempFilePath, pfxBuffer, { mode: 0o600 });
+  try {
+    fs.chmodSync(tempFilePath, 0o600);
+  } catch {
+    // Ignora em sistemas de arquivos sem suporte POSIX chmod
+  }
+
+  decodedPfxCache = { sha256: digest, filePath: tempFilePath };
+  registerPfxExitCleanup();
+  return tempFilePath;
+}
+
+/**
+ * Resolve o caminho do certificado A1 (.pfx):
+ * - Se `NFE_PFX_BASE64` estiver definido, decodifica para `os.tmpdir()` com permissão `0o600`
+ *   e reaproveita o arquivo enquanto o hash não mudar (nunca loga o conteúdo ou senha).
+ * - Caso contrário, usa `NFE_PFX_PATH` como fallback.
+ */
+export function resolvePfxPathFromEnv(options?: { skipCertificateFileCheck?: boolean }): string {
+  const pfxBase64Raw = process.env.NFE_PFX_BASE64?.trim();
+  if (pfxBase64Raw) {
+    return decodePfxBase64ToTempFile(pfxBase64Raw);
+  }
+
+  const pfxPathRaw = process.env.NFE_PFX_PATH?.trim();
+  if (!pfxPathRaw) {
+    throw new Error(
+      'Variável de ambiente obrigatória ausente: configure NFE_PFX_BASE64 (Render/cloud) ou NFE_PFX_PATH (local). Nunca versione .pfx no repositório.'
+    );
+  }
+
+  const pfxPath = path.isAbsolute(pfxPathRaw) ? pfxPathRaw : path.resolve(process.cwd(), pfxPathRaw);
+  if (!options?.skipCertificateFileCheck && !fs.existsSync(pfxPath)) {
+    throw new Error(
+      `Certificado A1 (.pfx) não encontrado no caminho informado em NFE_PFX_PATH: "${pfxPath}".`
+    );
+  }
+
+  return pfxPath;
+}
 
 /**
  * Carrega `.env.local` (prioridade) e `.env` sem sobrescrever variáveis já definidas em `process.env`.
@@ -282,15 +401,8 @@ export function loadNFeConfig(options?: { skipCertificateFileCheck?: boolean }):
     process.env.NFE_ALLOW_PRODUCTION
   );
 
-  const pfxPathRaw = requireEnv('NFE_PFX_PATH');
-  const pfxPath = path.isAbsolute(pfxPathRaw) ? pfxPathRaw : path.resolve(process.cwd(), pfxPathRaw);
+  const pfxPath = resolvePfxPathFromEnv(options);
   const pfxPassword = requireEnv('NFE_PASSWORD');
-
-  if (!options?.skipCertificateFileCheck && !fs.existsSync(pfxPath)) {
-    throw new Error(
-      `Certificado A1 (.pfx) não encontrado no caminho informado em NFE_PFX_PATH: "${pfxPath}".`
-    );
-  }
 
   const icpCaChainRaw = process.env.NFE_ICP_CA_PATH?.trim() || path.join('certs', 'icp-brasil-chain.pem');
   const icpCaChainPath = path.isAbsolute(icpCaChainRaw)
