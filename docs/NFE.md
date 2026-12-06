@@ -177,11 +177,35 @@ A virada para produção é **travada em runtime**: `NFE_ENV="production"` só �
 - [x] **Cadeia ICP-Brasil instalada e validada:** `certs/icp-brasil-chain.pem` presente no repositório (186 certificados oficiais ITI — AC Raiz v5/v10/v11/v12 + intermediárias), validado com `openssl verify` + `openssl s_client -CAfile certs/icp-brasil-chain.pem -connect nfe.fazenda.sp.gov.br:443` (`Verify return code: 0 (ok)`) e coberto por `nfe-gate-drive.test.ts` (TLS `rejectUnauthorized: true`).
 - [x] **Gates de segurança validados em teste:** `npx vitest run server/services/nfe/__tests__/nfe-gate-drive.test.ts server/services/nfe/__tests__/nfe-phase2.test.ts` confirma bloqueio de `NFE_ENV=production` sem `NFE_ALLOW_PRODUCTION=true` e bloqueio quando `icp-brasil-chain.pem` está ausente.
 - [ ] **Validação contábil:** Contador validou **CRT** (`4` MEI conforme NT 2024.001 ou `1` Simples Nacional), **CFOP** (`5102` interna / `6102` interestadual), **CSOSN** (`102`/`103`) e **NCM** de todos os produtos cadastrados.
-- [ ] **Credenciamento SEFAZ:** CNPJ + Inscrição Estadual habilitados para emissão de NF-e modelo 55 em **Produção** na SEFAZ-SP.
+- [ ] **Credenciamento SEFAZ + Numeração:** CNPJ + Inscrição Estadual habilitados para emissão de NF-e modelo 55 em **Produção** na SEFAZ-SP, e sequência numérica alinhada (`NFE_INITIAL_NUMBER` / `NFE_SERIE`).
 - [ ] **Certificado A1 renovado + senha nova:** Novo `.pfx` instalado fora do repositório (`NFE_PFX_PATH` local ou `NFE_PFX_BASE64` no Render) e senha rotacionada (`NFE_PASSWORD`) nos secrets do servidor (nunca no Git).
 - [ ] **Backup 5 anos validado com credenciais reais:** Configurar `GOOGLE_SERVICE_ACCOUNT_JSON` + `DRIVE_FOLDER_ID` no ambiente, rodar **`npm run drive:test`** confirmando upload (`TESTE-drive-check-*.txt`), retorno do `fileId` e `DELETE` automático, e confirmar gravação de `driveFileId` no Neon após emissão em homologação.
 - [ ] **Ativação controlada:** Somente após todos os itens acima concluídos, definir `NFE_ENV="production"` e `NFE_ALLOW_PRODUCTION="true"`.
 - [ ] **Teste piloto real:** Emitir **1 NF-e real de valor baixo** (ex: R$ 1,00–R$ 5,00), consultar a chave de 44 dígitos no Portal Nacional da NF-e, verificar o DANFE sem marca de homologação, confirmar o backup no Google Drive e cancelar a nota teste dentro do prazo legal (24h em SP) se aplicável.
+
+#### Controle de Numeração na Virada para Produção (`NFE_INITIAL_NUMBER` e `NFE_SERIE`)
+
+- Se o CNPJ **nunca emitiu NF-e modelo 55 em produção** na série `1`, mantenha `NFE_SERIE="1"` e `NFE_INITIAL_NUMBER="1"` (padrão).
+- Se o CNPJ **já emitiu NF-e anteriormente em outro sistema** na série `1`, configure **`NFE_INITIAL_NUMBER`** com o próximo número livre (ex: se a última nota emitida foi `42`, defina `NFE_INITIAL_NUMBER="43"`) **ou** utilize uma nova série (ex: `NFE_SERIE="2"`), evitando rejeições SEFAZ **`204` (Duplicidade de NF-e)** e **`539` (Duplicidade com diferença na Chave de Acesso)**.
+- Caso já existam notas de homologação gravadas no banco, confirme antes da virada se a numeração de produção inicia limpa na série escolhida.
+
+#### Tabela de Referência de NCMs — Vestuário (Apoio à Validação Contábil)
+
+> [!NOTE]
+> Os códigos abaixo servem apenas como **referência inicial de vestuário** (Capítulos 61 = malha e 62 = tecido plano) para acelerar a conferência com o contador. **Sempre valide o NCM exato de cada peça/composição antes do go-live em produção.**
+
+| Categoria / Peça | Malha (Cap. 61) | Tecido Plano (Cap. 62) | Observação |
+| :--- | :---: | :---: | :--- |
+| Camisetas / T-shirts (algodão) | `61091000` | — | Padrão atual em `NFE_NCM_PADRAO` |
+| Camisetas / Regatas (outras matérias têxteis / sintético) | `61099000` | — | Poliéster, viscose, poliamida |
+| Vestidos femininos (algodão) | `61044200` | `62044200` | `61044200` é fallback de `products.ts` |
+| Vestidos femininos (fibras sintéticas / artificiais) | `61044300` / `61044400` | `62044300` / `62044400` | Confirmar composição predominante |
+| Blusas / Camisas femininas (algodão / sintético) | `61061000` / `61062000` | `62063000` / `62064000` | Malha vs tecido plano |
+| Calças / Shorts femininos (algodão / sintético) | `61046200` / `61046300` | `62046200` / `62046300` | Inclui jeans (`62046200`) |
+| Saias (algodão / sintético) | `61045200` / `61045300` | `62045200` / `62045300` | Confirmar tecido |
+| Conjuntos femininos (algodão / sintético) | `61042200` / `61042300` | `62042200` / `62042300` | Ou emitir itens separados por peça |
+| Vestuário para bebês (algodão / sintético) | `61112000` / `61113000` | `62092000` / `62093000` | Linha bebê até ~86 cm |
+| Casacos / Moletons / Cardigãs | `61102000` / `61103000` | `62024000` / `62029000` | Algodão (`61102000`) / Sintético (`61103000`) |
 
 ---
 

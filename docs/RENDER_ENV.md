@@ -41,6 +41,8 @@ Este documento lista **todas as variáveis de ambiente exatas** necessárias par
 | `ERP_INTERNAL_API_KEY` | Sim | `<GERAR_HEX_64_CHARS_ALEATORIOS>` | Chave interna de autenticação M2M / acesso administrativo (obrigatória em `NODE_ENV=production`, senão o servidor recusa iniciar). |
 | `PII_ENCRYPTION_KEY` | Sim | `<GERAR_HEX_64_CHARS_32_BYTES>` | Chave AES-256 para criptografia de dados pessoais sensíveis (CPF/CNPJ/telefone) no banco (obrigatória em `NODE_ENV=production`). |
 | `OAUTH_STATE_SECRET` | Recomendada | `<GERAR_HEX_64_CHARS_ALEATORIOS>` | Segredo para assinar parâmetro `state` de fluxos OAuth de integrações (fallback para `JWT_SECRET` se omitido). |
+| `FIREBASE_PROJECT_ID` | Opcional* | `sagas-moda-prod` | ID do projeto Firebase (*obrigatório em `server/routes/auth.ts` **apenas** se a loja usar Login com Google via Firebase Auth; também adicionar `sagas.moda` em *Authorized domains* no Firebase Console). |
+| `ADMIN_PASSWORD` | Seed apenas | `<SENHA_FORTE_MIN_12_CHARS>` | Senha inicial do administrador usada exclusivamente ao executar `npm run db:seed` (`prisma/seed.ts`, mínimo 12 caracteres). Não precisa ficar ativa após o seed inicial. |
 | `AGENT_M2M_KEYS` | Opcional | `<CHAVE_AGENTE_1>,<CHAVE_AGENTE_2>` | Chaves M2M separadas por vírgula para rotas `/api/v2/agent/*` (deixar vazio se não houver agentes externos ativos). |
 
 > **Como gerar chaves criptográficas seguras (64 chars hex / 256 bits) localmente:**
@@ -88,8 +90,8 @@ Este documento lista **todas as variáveis de ambiente exatas** necessárias par
 | `NFE_NCM_PADRAO` | Sim | `61091000` | NCM padrão de 8 dígitos para itens sem NCM específico cadastrado. |
 | `NFE_CSOSN` | Sim | `102` | CSOSN padrão (`102` ou `103`). |
 | `NFE_CRT` | Sim | `4` | Código de Regime Tributário: **`4`** = MEI (NT 2024.001) ou `1` = Simples Nacional. |
-| `NFE_SERIE` | Sim | `1` | Série da NF-e (1 a 3 dígitos; padrão `1`). |
-| `NFE_INITIAL_NUMBER` | Opcional | `1` | Número inicial da sequência de NF-e caso ainda não haja notas emitidas no banco. |
+| `NFE_SERIE` | Sim | `1` | Série da NF-e (1 a 3 dígitos; padrão `1`). Se o CNPJ já emitiu NF-e na série `1` em outro sistema, avalie usar série `2` ou definir `NFE_INITIAL_NUMBER`. |
+| `NFE_INITIAL_NUMBER` | Opcional* | `1` | Número inicial da sequência de NF-e caso ainda não haja notas emitidas no banco (*obrigatório ajustar se o CNPJ já emitiu NF-e na mesma série fora do ERP, para evitar rejeição SEFAZ `204`/`539`). |
 | `NFE_OUTPUT_DIR` | Opcional | `/tmp/sagas-nfe` | Diretório temporário para artefatos transitórios de geração de DANFE (default `tmp/nfe-teste`). |
 
 ---
@@ -162,3 +164,18 @@ Resposta esperada (campos originais preservados + diagnóstico aditivo):
 - `nfeEnv`: deve permanecer `"homologation"` até o go-live autorizado.
 - `driveConfigured`: `true` quando `GOOGLE_SERVICE_ACCOUNT_JSON` e `DRIVE_FOLDER_ID` estão configurados.
 - `pixMode`: `"static"`, `"mercadopago"` ou `"hybrid"`.
+
+---
+
+## 9. Observações Críticas de Hosting (Render Free Tier, Docker e Vercel)
+
+> [!WARNING]
+> **Cold Start no Free Tier do Render:** instâncias gratuitas hibernam após ~15 minutos sem tráfego e levam **30–60 segundos** para acordar no primeiro acesso. Além de risco de timeout no checkout da loja, a hibernação/reinício descarta a fila em memória de retry do `backupDrive.ts` e os contadores em memória do rate-limiter. Para vendas contínuas em produção, recomenda-se **Render Starter ($7/mês)** (ou ping externo em `GET /api/health` a cada 10–14 min durante testes no Free).
+
+> [!CAUTION]
+> **O que NUNCA colocar na Vercel (Frontend ERP e Loja):**
+> - **NUNCA** defina `VITE_ERP_API_KEY` na Vercel do ERP Admin (`erp.sagas.moda`): qualquer variável `VITE_*` entra no bundle JavaScript público. O painel já autentica via JWT (`sagas_admin_token`).
+> - **NUNCA** defina `MERCADOPAGO_ACCESS_TOKEN` (ou `JWT_SECRET`, `NFE_PFX_BASE64`, `NFE_PASSWORD`, `GOOGLE_SERVICE_ACCOUNT_JSON`) na Vercel da loja (`sagas.moda`). Tokens privados devem existir **apenas** no Render.
+
+> [!NOTE]
+> **Atenção se o deploy no Render usar `Dockerfile`:** verifique se o estágio `runner` do `Dockerfile` inclui `certs/` (`certs/icp-brasil-chain.pem`) antes de virar `NFE_ENV=production`. Em runtime Node nativo no Render (`npm start`), `certs/` já é incluído diretamente do repositório. Para o passo a passo completo do dono, consulte `docs/GO_LIVE_OWNER_CHECKLIST.md`.
